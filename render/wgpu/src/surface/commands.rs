@@ -1335,7 +1335,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                                 MaskedItem::Draw(draw) => self.push_pending(draw),
                                 MaskedItem::Mask(command) => {
                                     self.set_scissor(None);
-                                    self.lists.commands.push(command);
+                                    self.push_command(command);
                                 }
                                 MaskedItem::Copy(region) => {
                                     self.flush_current();
@@ -1361,22 +1361,20 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     }
 
     fn push_pending(&mut self, draw: PendingDraw) {
+        let (index, offset) = self.push_draw(draw.transform, draw.vertices);
+        self.set_scissor(draw.scissor);
         let mut command = draw.command;
-        self.push_draw(draw.transform, draw.vertices, |instances, vertex_offset| {
-            command.set_indices(instances, vertex_offset);
-            command
-        });
-        // After `push_draw`, which may have started a new chunk, so the scissor is in the draw's.
-        if draw.scissor != self.scissor {
-            let command = self.lists.commands.pop().expect("push_draw adds the draw");
-            self.set_scissor(draw.scissor);
-            self.lists.commands.push(command);
-        }
+        command.set_indices(index, offset);
+        self.push_command(command);
+    }
+
+    fn push_command(&mut self, command: DrawCommand) {
+        self.lists.commands.push(command);
     }
 
     fn set_scissor(&mut self, scissor: Option<PixelRegion>) {
         if scissor != self.scissor {
-            self.lists.commands.push(DrawCommand::Scissor(
+            self.push_command(DrawCommand::Scissor(
                 scissor.unwrap_or_else(|| PixelRegion::for_whole_size(self.width, self.height)),
             ));
             self.scissor = scissor;
@@ -1615,8 +1613,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         &mut self,
         transform: Transforms,
         quad: Option<[PosUvVertex; 4]>,
-        command_builder: impl FnOnce(u32, Option<wgpu::BufferAddress>) -> DrawCommand,
-    ) {
+    ) -> (u32, Option<wgpu::BufferAddress>) {
         let fits = |count: usize, size: usize, buffer: &wgpu::Buffer| {
             ((count + 1) * size) as wgpu::BufferAddress <= buffer.size()
         };
@@ -1643,9 +1640,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             offset as wgpu::BufferAddress
         });
         self.lists.transforms.push(transform);
-        self.lists
-            .commands
-            .push(command_builder(instances, vertex_offset));
+        (instances, vertex_offset)
     }
     fn add_bitmap(
         &mut self,
