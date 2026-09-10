@@ -146,7 +146,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         match command {
             DrawCommand::RenderBitmap {
                 bitmap,
-                instance_index,
+                instances,
                 vertex_offset,
                 smoothing,
                 blend_mode,
@@ -154,7 +154,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             } => self.render_bitmap(
                 render_pass,
                 bitmap,
-                *instance_index,
+                instances,
                 *smoothing,
                 *blend_mode,
                 *render_stage3d,
@@ -163,29 +163,19 @@ impl<'encoder> CommandRenderer<'encoder> {
             DrawCommand::RenderTexture {
                 _texture,
                 binds,
-                instance_index,
+                instances,
                 vertex_offset,
                 blend_mode,
-            } => self.render_texture(
-                render_pass,
-                *instance_index,
-                *vertex_offset,
-                binds,
-                *blend_mode,
-            ),
+            } => self.render_texture(render_pass, instances, *vertex_offset, binds, *blend_mode),
             DrawCommand::RenderShape {
                 shape,
-                instance_index,
+                instances,
                 blend,
-            } => self.render_shape(render_pass, shape, *instance_index, *blend),
-            DrawCommand::DrawRect { instance_index } => {
-                self.draw_rect(render_pass, *instance_index)
-            }
-            DrawCommand::DrawLine { instance_index } => {
-                self.draw_lines::<false>(render_pass, *instance_index)
-            }
-            DrawCommand::DrawLineRect { instance_index } => {
-                self.draw_lines::<true>(render_pass, *instance_index)
+            } => self.render_shape(render_pass, shape, instances, *blend),
+            DrawCommand::DrawRect { instances } => self.draw_rect(render_pass, instances),
+            DrawCommand::DrawLine { instances } => self.draw_lines::<false>(render_pass, instances),
+            DrawCommand::DrawLineRect { instances } => {
+                self.draw_lines::<true>(render_pass, instances)
             }
             DrawCommand::PushMask => self.push_mask(render_pass),
             DrawCommand::ActivateMask => self.activate_mask(render_pass),
@@ -195,8 +185,8 @@ impl<'encoder> CommandRenderer<'encoder> {
                 maskee,
                 mask,
                 binds,
-                instance_index,
-            } => self.render_alpha_mask(render_pass, maskee, mask, binds, *instance_index),
+                instances,
+            } => self.render_alpha_mask(render_pass, maskee, mask, binds, instances),
             DrawCommand::Scissor(region) => render_pass.set_scissor_rect(
                 region.x_min,
                 region.y_min,
@@ -295,7 +285,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         index_buffer: &'encoder wgpu::Buffer,
         index_format: wgpu::IndexFormat,
         indices: std::ops::Range<u32>,
-        instance_index: u32,
+        instances: &Range<u32>,
     ) {
         let (vertices, base_vertex) = if self.descriptors.base_vertex {
             let base_vertex = vertex_offset / size_of::<V>() as wgpu::BufferAddress;
@@ -312,7 +302,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             self.index_buffer = Some((index_buffer, index_format));
         }
 
-        render_pass.draw_indexed(indices, base_vertex, instance_index..(instance_index + 1));
+        render_pass.draw_indexed(indices, base_vertex, instances.clone());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -320,7 +310,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
         bitmap: &'encoder BitmapHandle,
-        instance_index: u32,
+        instances: &Range<u32>,
         smoothing: bool,
         blend_mode: DirectBlend,
         render_stage3d: bool,
@@ -356,7 +346,7 @@ impl<'encoder> CommandRenderer<'encoder> {
                 &descriptors.quad.indices,
                 wgpu::IndexFormat::Uint32,
                 0..6,
-                instance_index,
+                instances,
             );
         }
     }
@@ -364,7 +354,7 @@ impl<'encoder> CommandRenderer<'encoder> {
     pub fn render_texture(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
-        instance_index: u32,
+        instances: &Range<u32>,
         vertex_offset: Option<wgpu::BufferAddress>,
         bind_group: &'encoder wgpu::BindGroup,
         blend_mode: DirectBlend,
@@ -388,7 +378,7 @@ impl<'encoder> CommandRenderer<'encoder> {
                 &self.descriptors.quad.indices,
                 wgpu::IndexFormat::Uint32,
                 0..6,
-                instance_index,
+                instances,
             );
         }
     }
@@ -397,7 +387,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
         shape: &'encoder ShapeHandle,
-        instance_index: u32,
+        instances: &Range<u32>,
         blend: DirectBlend,
     ) {
         let mesh = as_mesh(shape);
@@ -452,7 +442,7 @@ impl<'encoder> CommandRenderer<'encoder> {
                         &mesh.index_buffer,
                         mesh.index_format,
                         indices.clone(),
-                        instance_index,
+                        instances,
                     );
                 } else {
                     self.draw::<PosUvVertex>(
@@ -462,7 +452,7 @@ impl<'encoder> CommandRenderer<'encoder> {
                         &mesh.index_buffer,
                         mesh.index_format,
                         indices.clone(),
-                        instance_index,
+                        instances,
                     );
                 }
             }
@@ -475,7 +465,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         _maskee: &PoolOrArcTexture,
         _mask: &PoolOrArcTexture,
         bind_group: &'encoder wgpu::BindGroup,
-        instance_index: u32,
+        instances: &Range<u32>,
     ) {
         if cfg!(feature = "render_debug_labels") {
             render_pass.push_debug_group("render_alpha_mask");
@@ -490,7 +480,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             &self.descriptors.quad.indices,
             wgpu::IndexFormat::Uint32,
             0..6,
-            instance_index,
+            instances,
         );
 
         if cfg!(feature = "render_debug_labels") {
@@ -498,7 +488,11 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
     }
 
-    pub fn draw_rect(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>, instance_index: u32) {
+    pub fn draw_rect(
+        &mut self,
+        render_pass: &mut wgpu::RenderPass<'encoder>,
+        instances: &Range<u32>,
+    ) {
         self.prep_color(render_pass, DirectBlend::NORMAL);
 
         self.draw::<PosColorVertex>(
@@ -508,14 +502,14 @@ impl<'encoder> CommandRenderer<'encoder> {
             &self.descriptors.quad.indices,
             wgpu::IndexFormat::Uint32,
             0..6,
-            instance_index,
+            instances,
         );
     }
 
     pub fn draw_lines<const RECT: bool>(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
-        instance_index: u32,
+        instances: &Range<u32>,
     ) {
         self.prep_lines(render_pass);
 
@@ -530,7 +524,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             },
             wgpu::IndexFormat::Uint32,
             if RECT { 0..5 } else { 0..2 },
-            instance_index,
+            instances,
         );
     }
 
@@ -643,7 +637,7 @@ pub enum ChunkBlendMode {
 pub enum DrawCommand {
     RenderBitmap {
         bitmap: BitmapHandle,
-        instance_index: u32,
+        instances: Range<u32>,
         vertex_offset: Option<wgpu::BufferAddress>,
         smoothing: bool,
         blend_mode: DirectBlend,
@@ -652,7 +646,7 @@ pub enum DrawCommand {
     RenderTexture {
         _texture: Arc<PoolOrArcTexture>,
         binds: wgpu::BindGroup,
-        instance_index: u32,
+        instances: Range<u32>,
         vertex_offset: Option<wgpu::BufferAddress>,
         blend_mode: DirectBlend,
     },
@@ -660,21 +654,21 @@ pub enum DrawCommand {
         maskee: Box<PoolOrArcTexture>,
         mask: Box<PoolOrArcTexture>,
         binds: wgpu::BindGroup,
-        instance_index: u32,
+        instances: Range<u32>,
     },
     RenderShape {
         shape: ShapeHandle,
-        instance_index: u32,
+        instances: Range<u32>,
         blend: DirectBlend,
     },
     DrawRect {
-        instance_index: u32,
+        instances: Range<u32>,
     },
     DrawLine {
-        instance_index: u32,
+        instances: Range<u32>,
     },
     DrawLineRect {
-        instance_index: u32,
+        instances: Range<u32>,
     },
     PushMask,
     ActivateMask,
@@ -689,14 +683,14 @@ impl DrawCommand {
         Some(match self {
             DrawCommand::RenderBitmap {
                 bitmap,
-                instance_index,
+                instances,
                 vertex_offset,
                 smoothing,
                 blend_mode,
                 render_stage3d,
             } => DrawCommand::RenderBitmap {
                 bitmap: bitmap.clone(),
-                instance_index: *instance_index,
+                instances: instances.clone(),
                 vertex_offset: *vertex_offset,
                 smoothing: *smoothing,
                 blend_mode: *blend_mode,
@@ -705,33 +699,33 @@ impl DrawCommand {
             DrawCommand::RenderTexture {
                 _texture,
                 binds,
-                instance_index,
+                instances,
                 vertex_offset,
                 blend_mode,
             } => DrawCommand::RenderTexture {
                 _texture: _texture.clone(),
                 binds: binds.clone(),
-                instance_index: *instance_index,
+                instances: instances.clone(),
                 vertex_offset: *vertex_offset,
                 blend_mode: *blend_mode,
             },
             DrawCommand::RenderShape {
                 shape,
-                instance_index,
+                instances,
                 blend,
             } => DrawCommand::RenderShape {
                 shape: shape.clone(),
-                instance_index: *instance_index,
+                instances: instances.clone(),
                 blend: *blend,
             },
-            DrawCommand::DrawRect { instance_index } => DrawCommand::DrawRect {
-                instance_index: *instance_index,
+            DrawCommand::DrawRect { instances } => DrawCommand::DrawRect {
+                instances: instances.clone(),
             },
-            DrawCommand::DrawLine { instance_index } => DrawCommand::DrawLine {
-                instance_index: *instance_index,
+            DrawCommand::DrawLine { instances } => DrawCommand::DrawLine {
+                instances: instances.clone(),
             },
-            DrawCommand::DrawLineRect { instance_index } => DrawCommand::DrawLineRect {
-                instance_index: *instance_index,
+            DrawCommand::DrawLineRect { instances } => DrawCommand::DrawLineRect {
+                instances: instances.clone(),
             },
             _ => return None,
         })
@@ -740,23 +734,23 @@ impl DrawCommand {
     fn set_indices(&mut self, index: u32, offset: Option<wgpu::BufferAddress>) {
         match self {
             DrawCommand::RenderBitmap {
-                instance_index,
+                instances,
                 vertex_offset,
                 ..
             }
             | DrawCommand::RenderTexture {
-                instance_index,
+                instances,
                 vertex_offset,
                 ..
             } => {
-                *instance_index = index;
+                *instances = index..index + 1;
                 *vertex_offset = offset;
             }
-            DrawCommand::RenderAlphaMask { instance_index, .. }
-            | DrawCommand::RenderShape { instance_index, .. }
-            | DrawCommand::DrawRect { instance_index }
-            | DrawCommand::DrawLine { instance_index }
-            | DrawCommand::DrawLineRect { instance_index } => *instance_index = index,
+            DrawCommand::RenderAlphaMask { instances, .. }
+            | DrawCommand::RenderShape { instances, .. }
+            | DrawCommand::DrawRect { instances }
+            | DrawCommand::DrawLine { instances }
+            | DrawCommand::DrawLineRect { instances } => *instances = index..index + 1,
             DrawCommand::PushMask
             | DrawCommand::ActivateMask
             | DrawCommand::DeactivateMask
@@ -1368,14 +1362,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
     fn push_pending(&mut self, draw: PendingDraw) {
         let mut command = draw.command;
-        self.push_draw(
-            draw.transform,
-            draw.vertices,
-            |instance_index, vertex_offset| {
-                command.set_indices(instance_index, vertex_offset);
-                command
-            },
-        );
+        self.push_draw(draw.transform, draw.vertices, |instances, vertex_offset| {
+            command.set_indices(instances, vertex_offset);
+            command
+        });
         // After `push_draw`, which may have started a new chunk, so the scissor is in the draw's.
         if draw.scissor != self.scissor {
             let command = self.lists.commands.pop().expect("push_draw adds the draw");
@@ -1560,7 +1550,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         tz: f64,
         color_transform: ColorTransform,
         footprint: Footprint,
-        command_builder: impl FnOnce(u32) -> DrawCommand,
+        command_builder: impl FnOnce(Range<u32>) -> DrawCommand,
     ) {
         self.add_to_current_with_vertices(
             matrix,
@@ -1568,7 +1558,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             color_transform,
             None,
             footprint,
-            |instance_index, _| command_builder(instance_index),
+            |instances, _| command_builder(instances),
         )
     }
 
@@ -1579,7 +1569,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         color_transform: ColorTransform,
         vertices: Option<&[PosUvVertex]>,
         footprint: Footprint,
-        command_builder: impl FnOnce(u32, Option<wgpu::BufferAddress>) -> DrawCommand,
+        command_builder: impl FnOnce(Range<u32>, Option<wgpu::BufferAddress>) -> DrawCommand,
     ) {
         let transform = Transforms {
             world_matrix: [
@@ -1602,7 +1592,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 v.try_into()
                     .expect("Batched draws have a quad's vertices or none")
             }),
-            command: command_builder(0, vertices.map(|_| 0)),
+            command: command_builder(0..0, vertices.map(|_| 0)),
             scissor: None,
         };
         if let Some(block) = &mut self.masked {
@@ -1646,7 +1636,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             self.flush_current();
         }
         let start = self.chunk_start;
-        let instance_index = (self.lists.transforms.len() - start.transforms) as u32;
+        let instances = (self.lists.transforms.len() - start.transforms) as u32;
         let vertex_offset = quad.map(|quad| {
             let offset = (self.lists.quads.len() - start.quads) * quad_size;
             self.lists.quads.push(quad);
@@ -1655,7 +1645,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         self.lists.transforms.push(transform);
         self.lists
             .commands
-            .push(command_builder(instance_index, vertex_offset));
+            .push(command_builder(instances, vertex_offset));
     }
     fn add_bitmap(
         &mut self,
@@ -1697,9 +1687,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             transform.color_transform,
             Some(vertices),
             footprint,
-            |instance_index, vertex_offset| DrawCommand::RenderBitmap {
+            |instances, vertex_offset| DrawCommand::RenderBitmap {
                 bitmap,
-                instance_index,
+                instances,
                 vertex_offset,
                 smoothing,
                 blend_mode: blend,
@@ -1718,9 +1708,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             transform.tz,
             transform.color_transform,
             footprint,
-            |instance_index| DrawCommand::RenderShape {
+            |instances| DrawCommand::RenderShape {
                 shape,
-                instance_index,
+                instances,
                 blend,
             },
         );
@@ -1991,10 +1981,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 region: footprint,
                 reads_below,
             },
-            |instance_index, vertex_offset| DrawCommand::RenderTexture {
+            |instances, vertex_offset| DrawCommand::RenderTexture {
                 _texture: texture,
                 binds,
-                instance_index,
+                instances,
                 vertex_offset,
                 blend_mode: blend,
             },
@@ -2168,10 +2158,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     transform.tz,
                     transform.color_transform,
                     footprint,
-                    |instance_index| DrawCommand::RenderTexture {
+                    |instances| DrawCommand::RenderTexture {
                         _texture: Arc::new(texture),
                         binds: bind_group,
-                        instance_index,
+                        instances,
                         vertex_offset: None,
                         blend_mode,
                     },
@@ -2254,9 +2244,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             transform.tz,
             transform.color_transform,
             footprint,
-            |instance_index| DrawCommand::RenderBitmap {
+            |instances| DrawCommand::RenderBitmap {
                 bitmap,
-                instance_index,
+                instances,
                 vertex_offset: None,
                 smoothing: false,
                 blend_mode: DirectBlend::NORMAL,
@@ -2276,7 +2266,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             0.0,
             ColorTransform::multiply_from(color),
             footprint,
-            |instance_index| DrawCommand::DrawRect { instance_index },
+            |instances| DrawCommand::DrawRect { instances },
         );
     }
 
@@ -2294,7 +2284,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 0.0,
                 ColorTransform::multiply_from(color),
                 footprint,
-                |instance_index| DrawCommand::DrawLine { instance_index },
+                |instances| DrawCommand::DrawLine { instances },
             );
         }
     }
@@ -2313,7 +2303,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 0.0,
                 ColorTransform::multiply_from(color),
                 footprint,
-                |instance_index| DrawCommand::DrawLineRect { instance_index },
+                |instances| DrawCommand::DrawLineRect { instances },
             );
         }
     }
@@ -2405,17 +2395,13 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             });
 
         let footprint = self.quad_footprint(&matrix);
-        self.add_to_current(
-            matrix,
-            0.0,
-            Default::default(),
-            footprint,
-            |instance_index| DrawCommand::RenderAlphaMask {
+        self.add_to_current(matrix, 0.0, Default::default(), footprint, |instances| {
+            DrawCommand::RenderAlphaMask {
                 maskee: Box::new(maskee),
                 mask: Box::new(mask),
                 binds,
-                instance_index,
-            },
-        );
+                instances,
+            }
+        });
     }
 }
