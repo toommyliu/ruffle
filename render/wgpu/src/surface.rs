@@ -1,7 +1,10 @@
 pub(crate) mod buffers;
+mod chunk;
 mod commands;
 pub mod target;
 
+use self::chunk::{Chunk, ChunkBlendMode, CommandRenderer, DrawCommand};
+use self::commands::chunk_blends;
 use crate::backend::RenderTargetMode;
 use crate::blend::ComplexBlend;
 use crate::buffer_pool::TexturePool;
@@ -9,7 +12,6 @@ use crate::filters::FilterSource;
 use crate::mesh::Mesh;
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
 use crate::surface::buffers::ChunkBuffers;
-use crate::surface::commands::{Chunk, CommandRenderer, DrawCommand, chunk_blends};
 use crate::utils::run_copy_pipeline;
 use crate::{Descriptors, MaskState, Pipelines};
 use ruffle_render::bitmap::PixelRegion;
@@ -22,8 +24,6 @@ use tracing::instrument;
 use wgpu_profiler::Scope;
 
 pub use crate::surface::commands::{ChunkLists, DrawBatch, LayerRef};
-
-use self::commands::ChunkBlendMode;
 
 #[derive(Debug)]
 pub struct Surface {
