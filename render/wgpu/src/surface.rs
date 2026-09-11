@@ -1,3 +1,4 @@
+use self::mask::MaskState;
 pub(crate) mod buffers;
 mod chunk;
 mod commands;
@@ -127,8 +128,7 @@ impl Surface {
             draw_encoder,
         );
 
-        let mut num_masks = 0;
-        let mut mask_state = MaskMode::NoMask;
+        let mut mask_state = MaskState::empty();
         let mut lists = chunk_blends(
             commands,
             descriptors,
@@ -170,7 +170,7 @@ impl Surface {
                     let masks_after =
                         chunk
                             .iter()
-                            .fold(num_masks, |masks, command| match command {
+                            .fold(mask_state.count, |masks, command| match command {
                                 DrawCommand::PushMask => masks + 1,
                                 DrawCommand::PopMask => masks - 1,
                                 _ => masks,
@@ -193,7 +193,7 @@ impl Surface {
                                 target.stencil_attachment(
                                     descriptors,
                                     texture_pool,
-                                    num_masks > 0,
+                                    mask_state.count > 0,
                                     masks_after > 0,
                                 )
                             } else {
@@ -211,7 +211,6 @@ impl Surface {
                         &self.pipelines,
                         descriptors,
                         &chunk_buffers.vertex_buffer,
-                        num_masks,
                         mask_state,
                         needs_stencil,
                         opaque,
@@ -226,7 +225,6 @@ impl Surface {
                         }
                     }
 
-                    num_masks = renderer.num_masks();
                     mask_state = renderer.mask_state();
                 }
                 Chunk::CopyParent { regions } => {
@@ -396,8 +394,8 @@ impl Surface {
                                 target.stencil_attachment(
                                     descriptors,
                                     texture_pool,
-                                    num_masks > 0,
-                                    num_masks > 0,
+                                    mask_state.count > 0,
+                                    mask_state.count > 0,
                                 )
                             } else {
                                 None
@@ -410,20 +408,20 @@ impl Surface {
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
 
                     if needs_stencil {
-                        match mask_state {
+                        match mask_state.mode {
                             MaskMode::NoMask => {}
                             MaskMode::DrawMaskStencil => {
-                                render_pass.set_stencil_reference(num_masks - 1);
+                                render_pass.set_stencil_reference(mask_state.count - 1);
                             }
                             MaskMode::DrawMaskedContent => {
-                                render_pass.set_stencil_reference(num_masks);
+                                render_pass.set_stencil_reference(mask_state.count);
                             }
                             MaskMode::ClearMaskStencil => {
-                                render_pass.set_stencil_reference(num_masks);
+                                render_pass.set_stencil_reference(mask_state.count);
                             }
                         }
                         render_pass.set_pipeline(
-                            self.pipelines.complex_blends[blend_mode].pipeline_for(mask_state),
+                            self.pipelines.complex_blends[blend_mode].pipeline_for(mask_state.mode),
                         );
                     } else {
                         render_pass.set_pipeline(
