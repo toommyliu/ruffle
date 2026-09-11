@@ -149,10 +149,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             DrawCommand::DrawLineRect { instances } => {
                 self.draw_lines::<true>(render_pass, instances)
             }
-            DrawCommand::PushMask => self.mask_state.push_mask(),
-            DrawCommand::ActivateMask => self.mask_state.activate_mask(),
-            DrawCommand::DeactivateMask => self.mask_state.deactivate_mask(),
-            DrawCommand::PopMask => self.mask_state.pop_mask(),
+            DrawCommand::SetMask(state) => self.mask_state = *state,
             DrawCommand::RenderAlphaMask {
                 maskee,
                 mask,
@@ -577,10 +574,7 @@ pub enum DrawCommand {
     DrawLineRect {
         instances: Range<u32>,
     },
-    PushMask,
-    ActivateMask,
-    DeactivateMask,
-    PopMask,
+    SetMask(MaskState),
     Scissor(PixelRegion),
 }
 
@@ -658,11 +652,7 @@ impl DrawCommand {
             | DrawCommand::DrawRect { instances }
             | DrawCommand::DrawLine { instances }
             | DrawCommand::DrawLineRect { instances } => *instances = index..index + 1,
-            DrawCommand::PushMask
-            | DrawCommand::ActivateMask
-            | DrawCommand::DeactivateMask
-            | DrawCommand::PopMask
-            | DrawCommand::Scissor(_) => {}
+            DrawCommand::SetMask(_) | DrawCommand::Scissor(_) => {}
         }
     }
 
@@ -674,10 +664,7 @@ impl DrawCommand {
             DrawCommand::DrawRect { .. } => "draw rect",
             DrawCommand::DrawLine { .. } => "draw line",
             DrawCommand::DrawLineRect { .. } => "draw line rect",
-            DrawCommand::PushMask => "push mask",
-            DrawCommand::ActivateMask => "activate mask",
-            DrawCommand::DeactivateMask => "deactivate mask",
-            DrawCommand::PopMask => "pop mask",
+            DrawCommand::SetMask(_) => "set mask state",
             DrawCommand::RenderAlphaMask { .. } => "render alpha mask",
             DrawCommand::Scissor(_) => "scissor",
         }

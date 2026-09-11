@@ -167,14 +167,14 @@ impl Surface {
                         bytemuck::cast_slice(&lists.quads[quads]),
                     );
                     let chunk = &lists.commands[commands];
-                    let masks_after =
-                        chunk
-                            .iter()
-                            .fold(mask_state.count, |masks, command| match command {
-                                DrawCommand::PushMask => masks + 1,
-                                DrawCommand::PopMask => masks - 1,
-                                _ => masks,
-                            });
+                    let masks_after = chunk
+                        .iter()
+                        .rev()
+                        .find_map(|command| match command {
+                            DrawCommand::SetMask(state) => Some(state.count),
+                            _ => None,
+                        })
+                        .unwrap_or(mask_state.count);
                     crate::backend::count_render_pass(crate::stats::PassKind::Draw);
                     let parent_copy = target.parent_copy(descriptors);
                     let (color, reseed) = target.pass_color_attachment(descriptors, texture_pool);

@@ -1,4 +1,5 @@
 use super::chunk::{Chunk, ChunkBlendMode, DrawCommand, LayerRect};
+use super::mask::MaskState;
 use super::target::PoolOrArcTexture;
 use crate::backend::RenderTargetMode;
 use crate::blend::{BlendType, ComplexBlend, DirectBlend};
@@ -526,7 +527,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     /// The scissor the chunk being built leaves set, if it isn't the whole target.
     scissor: Option<PixelRegion>,
     needs_stencil: bool,
-    num_masks: i32,
+    mask_state: MaskState,
     batch: DrawBatch,
     masked: Option<MaskedBlock>,
     /// One entry for each of the list's blend layers, in order: where its content
@@ -570,7 +571,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             chunk_start: ListLengths::default(),
             scissor: None,
             needs_stencil: false,
-            num_masks: 0,
+            mask_state: MaskState::empty(),
             batch: chunk_buffers.take_batch(),
             masked: None,
             atlas_layers: VecDeque::new(),
@@ -1374,7 +1375,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         //
         // TODO Add support for shader blends in masks.
         let is_shader_blend_in_mask =
-            self.num_masks > 0 && matches!(blend_type, BlendType::Shader(_));
+            self.mask_state.count > 0 && matches!(blend_type, BlendType::Shader(_));
         let direct = if is_shader_blend_in_mask {
             Some(DirectBlend::NORMAL)
         } else {
@@ -1457,7 +1458,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 let chunk = Chunk::Blend {
                     texture: target.take_color_texture(),
                     blend_mode: chunk_blend_mode,
-                    needs_stencil: self.num_masks > 0,
+                    needs_stencil: self.mask_state.count > 0,
                     region: layer_rect,
                 };
                 if let Some(block) = &mut self.masked {
@@ -1583,25 +1584,27 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn push_mask(&mut self) {
-        self.num_masks += 1;
+        self.mask_state.push_mask();
         self.masked
             .get_or_insert_with(|| self.batch.masked_block())
             .items
-            .push(MaskedItem::Mask(DrawCommand::PushMask));
+            .push(MaskedItem::Mask(DrawCommand::SetMask(self.mask_state)));
     }
 
     fn activate_mask(&mut self) {
-        self.record_mask(DrawCommand::ActivateMask);
+        self.mask_state.activate_mask();
+        self.record_mask(DrawCommand::SetMask(self.mask_state));
     }
 
     fn deactivate_mask(&mut self) {
-        self.record_mask(DrawCommand::DeactivateMask);
+        self.mask_state.deactivate_mask();
+        self.record_mask(DrawCommand::SetMask(self.mask_state));
     }
 
     fn pop_mask(&mut self) {
-        self.num_masks -= 1;
-        self.record_mask(DrawCommand::PopMask);
-        if self.num_masks == 0 {
+        self.mask_state.pop_mask();
+        self.record_mask(DrawCommand::SetMask(self.mask_state));
+        if self.mask_state.count == 0 {
             self.finish_masked_block();
         }
     }
