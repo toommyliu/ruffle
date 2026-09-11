@@ -109,16 +109,10 @@ impl<'encoder> CommandRenderer<'encoder> {
         render_pass: &mut wgpu::RenderPass<'encoder>,
         command: &'encoder DrawCommand,
     ) {
-        if self.needs_stencil {
-            match self.mask_state.mode {
-                MaskMode::NoMask => {}
-                MaskMode::DrawMaskStencil => {
-                    self.set_stencil_reference(render_pass, self.mask_state.count - 1);
-                }
-                MaskMode::DrawMaskedContent | MaskMode::ClearMaskStencil => {
-                    self.set_stencil_reference(render_pass, self.mask_state.count);
-                }
-            }
+        if self.needs_stencil
+            && let Some(reference) = self.mask_state.stencil_reference()
+        {
+            self.set_stencil_reference(render_pass, reference);
         }
 
         match command {

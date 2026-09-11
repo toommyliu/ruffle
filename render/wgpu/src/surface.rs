@@ -15,7 +15,7 @@ use crate::mesh::Mesh;
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
 use crate::surface::buffers::ChunkBuffers;
 use crate::utils::run_copy_pipeline;
-use crate::{Descriptors, MaskMode, Pipelines};
+use crate::{Descriptors, Pipelines};
 use ruffle_render::bitmap::PixelRegion;
 use ruffle_render::commands::CommandList;
 use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
@@ -408,17 +408,8 @@ impl Surface {
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
 
                     if needs_stencil {
-                        match mask_state.mode {
-                            MaskMode::NoMask => {}
-                            MaskMode::DrawMaskStencil => {
-                                render_pass.set_stencil_reference(mask_state.count - 1);
-                            }
-                            MaskMode::DrawMaskedContent => {
-                                render_pass.set_stencil_reference(mask_state.count);
-                            }
-                            MaskMode::ClearMaskStencil => {
-                                render_pass.set_stencil_reference(mask_state.count);
-                            }
+                        if let Some(reference) = mask_state.stencil_reference() {
+                            render_pass.set_stencil_reference(reference);
                         }
                         render_pass.set_pipeline(
                             self.pipelines.complex_blends[blend_mode].pipeline_for(mask_state.mode),

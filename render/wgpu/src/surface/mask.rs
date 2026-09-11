@@ -22,3 +22,13 @@ impl MaskState {
         }
     }
 }
+
+impl MaskState {
+    pub fn stencil_reference(self) -> Option<u32> {
+        match self.mode {
+            MaskMode::NoMask => None,
+            MaskMode::DrawMaskStencil => Some(self.count - 1),
+            MaskMode::DrawMaskedContent | MaskMode::ClearMaskStencil => Some(self.count),
+        }
+    }
+}
