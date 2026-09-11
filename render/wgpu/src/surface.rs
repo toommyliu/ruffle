@@ -1,6 +1,7 @@
 pub(crate) mod buffers;
 mod chunk;
 mod commands;
+pub(crate) mod mask;
 pub mod target;
 
 use self::chunk::{Chunk, ChunkBlendMode, CommandRenderer, DrawCommand};
