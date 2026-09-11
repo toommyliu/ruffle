@@ -159,10 +159,10 @@ impl<'encoder> CommandRenderer<'encoder> {
             DrawCommand::DrawLineRect { instances } => {
                 self.draw_lines::<true>(render_pass, instances)
             }
-            DrawCommand::PushMask => self.push_mask(render_pass),
-            DrawCommand::ActivateMask => self.activate_mask(render_pass),
-            DrawCommand::DeactivateMask => self.deactivate_mask(render_pass),
-            DrawCommand::PopMask => self.pop_mask(render_pass),
+            DrawCommand::PushMask => self.push_mask(),
+            DrawCommand::ActivateMask => self.activate_mask(),
+            DrawCommand::DeactivateMask => self.deactivate_mask(),
+            DrawCommand::PopMask => self.pop_mask(),
             DrawCommand::RenderAlphaMask {
                 maskee,
                 mask,
@@ -510,31 +510,27 @@ impl<'encoder> CommandRenderer<'encoder> {
         );
     }
 
-    pub fn push_mask(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>) {
+    pub fn push_mask(&mut self) {
         debug_assert!(
             self.mask_state == MaskState::NoMask || self.mask_state == MaskState::DrawMaskedContent
         );
         self.num_masks += 1;
         self.mask_state = MaskState::DrawMaskStencil;
-        self.set_stencil_reference(render_pass, self.num_masks - 1);
     }
 
-    pub fn activate_mask(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>) {
+    pub fn activate_mask(&mut self) {
         debug_assert!(self.num_masks > 0 && self.mask_state == MaskState::DrawMaskStencil);
         self.mask_state = MaskState::DrawMaskedContent;
-        self.set_stencil_reference(render_pass, self.num_masks);
     }
 
-    pub fn deactivate_mask(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>) {
+    pub fn deactivate_mask(&mut self) {
         debug_assert!(self.num_masks > 0 && self.mask_state == MaskState::DrawMaskedContent);
         self.mask_state = MaskState::ClearMaskStencil;
-        self.set_stencil_reference(render_pass, self.num_masks);
     }
 
-    pub fn pop_mask(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>) {
+    pub fn pop_mask(&mut self) {
         debug_assert!(self.num_masks > 0 && self.mask_state == MaskState::ClearMaskStencil);
         self.num_masks -= 1;
-        self.set_stencil_reference(render_pass, self.num_masks);
         if self.num_masks == 0 {
             self.mask_state = MaskState::NoMask;
         } else {
