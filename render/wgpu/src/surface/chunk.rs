@@ -149,10 +149,10 @@ impl<'encoder> CommandRenderer<'encoder> {
             DrawCommand::DrawLineRect { instances } => {
                 self.draw_lines::<true>(render_pass, instances)
             }
-            DrawCommand::PushMask => self.push_mask(),
-            DrawCommand::ActivateMask => self.activate_mask(),
-            DrawCommand::DeactivateMask => self.deactivate_mask(),
-            DrawCommand::PopMask => self.pop_mask(),
+            DrawCommand::PushMask => self.mask_state.push_mask(),
+            DrawCommand::ActivateMask => self.mask_state.activate_mask(),
+            DrawCommand::DeactivateMask => self.mask_state.deactivate_mask(),
+            DrawCommand::PopMask => self.mask_state.pop_mask(),
             DrawCommand::RenderAlphaMask {
                 maskee,
                 mask,
@@ -501,41 +501,6 @@ impl<'encoder> CommandRenderer<'encoder> {
             if RECT { 0..5 } else { 0..2 },
             instances,
         );
-    }
-
-    pub fn push_mask(&mut self) {
-        debug_assert!(
-            self.mask_state.mode == MaskMode::NoMask
-                || self.mask_state.mode == MaskMode::DrawMaskedContent
-        );
-        self.mask_state.count += 1;
-        self.mask_state.mode = MaskMode::DrawMaskStencil;
-    }
-
-    pub fn activate_mask(&mut self) {
-        debug_assert!(
-            self.mask_state.count > 0 && self.mask_state.mode == MaskMode::DrawMaskStencil
-        );
-        self.mask_state.mode = MaskMode::DrawMaskedContent;
-    }
-
-    pub fn deactivate_mask(&mut self) {
-        debug_assert!(
-            self.mask_state.count > 0 && self.mask_state.mode == MaskMode::DrawMaskedContent
-        );
-        self.mask_state.mode = MaskMode::ClearMaskStencil;
-    }
-
-    pub fn pop_mask(&mut self) {
-        debug_assert!(
-            self.mask_state.count > 0 && self.mask_state.mode == MaskMode::ClearMaskStencil
-        );
-        self.mask_state.count -= 1;
-        if self.mask_state.count == 0 {
-            self.mask_state.mode = MaskMode::NoMask;
-        } else {
-            self.mask_state.mode = MaskMode::DrawMaskedContent;
-        };
     }
 
     pub fn mask_state(&self) -> MaskState {
