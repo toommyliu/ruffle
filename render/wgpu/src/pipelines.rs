@@ -1,7 +1,7 @@
 use crate::blend::{ComplexBlend, DirectBlend, TrivialBlend};
 use crate::layouts::BindLayouts;
 use crate::shaders::Shaders;
-use crate::{MaskState, PosColorVertex, PosUvVertex, PosVertex};
+use crate::{MaskMode, PosColorVertex, PosUvVertex, PosVertex};
 use enum_map::{EnumMap, enum_map};
 use std::sync::OnceLock;
 use wgpu::{BlendState, PrimitiveTopology, vertex_attr_array};
@@ -48,7 +48,7 @@ pub struct ShapePipeline {
     vertex_buffers: &'static [Option<wgpu::VertexBufferLayout<'static>>],
     blend: BlendState,
     primitive_topology: PrimitiveTopology,
-    pipelines: EnumMap<MaskState, OnceLock<wgpu::RenderPipeline>>,
+    pipelines: EnumMap<MaskMode, OnceLock<wgpu::RenderPipeline>>,
     stencilless: OnceLock<wgpu::RenderPipeline>,
 }
 
@@ -84,7 +84,7 @@ pub struct MultiplyPipelines {
 }
 
 impl ShapePipeline {
-    pub fn pipeline_for(&self, mask_state: MaskState) -> &wgpu::RenderPipeline {
+    pub fn pipeline_for(&self, mask_state: MaskMode) -> &wgpu::RenderPipeline {
         self.pipelines[mask_state].get_or_init(|| self.create(Some(mask_state)))
     }
 
@@ -92,7 +92,7 @@ impl ShapePipeline {
         self.stencilless.get_or_init(|| self.create(None))
     }
 
-    fn create(&self, mask_state: Option<MaskState>) -> wgpu::RenderPipeline {
+    fn create(&self, mask_state: Option<MaskMode>) -> wgpu::RenderPipeline {
         let (depth_stencil, write_mask) = match mask_state {
             None => (None, wgpu::ColorWrites::ALL),
             Some(mask_state) => {
@@ -132,7 +132,7 @@ impl ShapePipeline {
     }
 }
 
-fn mask_stencil_state(mask_state: MaskState) -> (wgpu::StencilFaceState, wgpu::ColorWrites) {
+fn mask_stencil_state(mask_state: MaskMode) -> (wgpu::StencilFaceState, wgpu::ColorWrites) {
     let face = |compare, pass_op| wgpu::StencilFaceState {
         compare,
         fail_op: wgpu::StencilOperation::Keep,
@@ -140,22 +140,22 @@ fn mask_stencil_state(mask_state: MaskState) -> (wgpu::StencilFaceState, wgpu::C
         pass_op,
     };
     match mask_state {
-        MaskState::NoMask => (
+        MaskMode::NoMask => (
             face(wgpu::CompareFunction::Always, wgpu::StencilOperation::Keep),
             wgpu::ColorWrites::ALL,
         ),
-        MaskState::DrawMaskStencil => (
+        MaskMode::DrawMaskStencil => (
             face(
                 wgpu::CompareFunction::Equal,
                 wgpu::StencilOperation::IncrementClamp,
             ),
             wgpu::ColorWrites::empty(),
         ),
-        MaskState::DrawMaskedContent => (
+        MaskMode::DrawMaskedContent => (
             face(wgpu::CompareFunction::Equal, wgpu::StencilOperation::Keep),
             wgpu::ColorWrites::ALL,
         ),
-        MaskState::ClearMaskStencil => (
+        MaskMode::ClearMaskStencil => (
             face(
                 wgpu::CompareFunction::Equal,
                 wgpu::StencilOperation::DecrementClamp,

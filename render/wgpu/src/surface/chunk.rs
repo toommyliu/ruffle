@@ -2,9 +2,7 @@ use super::target::PoolOrArcTexture;
 use crate::blend::{ComplexBlend, DirectBlend};
 use crate::mesh::{DrawType, as_mesh};
 use crate::pipelines::{MultiplyPipelines, ShapePipeline};
-use crate::{
-    Descriptors, MaskState, Pipelines, PosColorVertex, PosUvVertex, PosVertex, as_texture,
-};
+use crate::{Descriptors, MaskMode, Pipelines, PosColorVertex, PosUvVertex, PosVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion};
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
@@ -14,7 +12,7 @@ pub struct CommandRenderer<'encoder> {
     pipelines: &'encoder Pipelines,
     descriptors: &'encoder Descriptors,
     num_masks: u32,
-    mask_state: MaskState,
+    mask_state: MaskMode,
     needs_stencil: bool,
     opaque_target: bool,
     dynamic_vertex_buffer: &'encoder wgpu::Buffer,
@@ -33,7 +31,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         descriptors: &'encoder Descriptors,
         dynamic_vertex_buffer: &'encoder wgpu::Buffer,
         num_masks: u32,
-        mask_state: MaskState,
+        mask_state: MaskMode,
         needs_stencil: bool,
         opaque_target: bool,
         parent_copy: Option<&'encoder wgpu::BindGroup>,
@@ -115,11 +113,11 @@ impl<'encoder> CommandRenderer<'encoder> {
     ) {
         if self.needs_stencil {
             match self.mask_state {
-                MaskState::NoMask => {}
-                MaskState::DrawMaskStencil => {
+                MaskMode::NoMask => {}
+                MaskMode::DrawMaskStencil => {
                     self.set_stencil_reference(render_pass, self.num_masks - 1);
                 }
-                MaskState::DrawMaskedContent | MaskState::ClearMaskStencil => {
+                MaskMode::DrawMaskedContent | MaskMode::ClearMaskStencil => {
                     self.set_stencil_reference(render_pass, self.num_masks);
                 }
             }
@@ -374,8 +372,8 @@ impl<'encoder> CommandRenderer<'encoder> {
     ) {
         let mesh = as_mesh(shape);
         for draw in &mesh.draws {
-            let num_indices = if self.mask_state != MaskState::DrawMaskStencil
-                && self.mask_state != MaskState::ClearMaskStencil
+            let num_indices = if self.mask_state != MaskMode::DrawMaskStencil
+                && self.mask_state != MaskMode::ClearMaskStencil
             {
                 draw.num_indices
             } else {
@@ -512,29 +510,29 @@ impl<'encoder> CommandRenderer<'encoder> {
 
     pub fn push_mask(&mut self) {
         debug_assert!(
-            self.mask_state == MaskState::NoMask || self.mask_state == MaskState::DrawMaskedContent
+            self.mask_state == MaskMode::NoMask || self.mask_state == MaskMode::DrawMaskedContent
         );
         self.num_masks += 1;
-        self.mask_state = MaskState::DrawMaskStencil;
+        self.mask_state = MaskMode::DrawMaskStencil;
     }
 
     pub fn activate_mask(&mut self) {
-        debug_assert!(self.num_masks > 0 && self.mask_state == MaskState::DrawMaskStencil);
-        self.mask_state = MaskState::DrawMaskedContent;
+        debug_assert!(self.num_masks > 0 && self.mask_state == MaskMode::DrawMaskStencil);
+        self.mask_state = MaskMode::DrawMaskedContent;
     }
 
     pub fn deactivate_mask(&mut self) {
-        debug_assert!(self.num_masks > 0 && self.mask_state == MaskState::DrawMaskedContent);
-        self.mask_state = MaskState::ClearMaskStencil;
+        debug_assert!(self.num_masks > 0 && self.mask_state == MaskMode::DrawMaskedContent);
+        self.mask_state = MaskMode::ClearMaskStencil;
     }
 
     pub fn pop_mask(&mut self) {
-        debug_assert!(self.num_masks > 0 && self.mask_state == MaskState::ClearMaskStencil);
+        debug_assert!(self.num_masks > 0 && self.mask_state == MaskMode::ClearMaskStencil);
         self.num_masks -= 1;
         if self.num_masks == 0 {
-            self.mask_state = MaskState::NoMask;
+            self.mask_state = MaskMode::NoMask;
         } else {
-            self.mask_state = MaskState::DrawMaskedContent;
+            self.mask_state = MaskMode::DrawMaskedContent;
         };
     }
 
@@ -542,7 +540,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         self.num_masks
     }
 
-    pub fn mask_state(&self) -> MaskState {
+    pub fn mask_state(&self) -> MaskMode {
         self.mask_state
     }
 }
