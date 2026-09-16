@@ -2,7 +2,7 @@ use super::target::PoolOrArcTexture;
 use crate::backend::RenderTargetMode;
 use crate::blend::{BlendType, ComplexBlend, DirectBlend};
 use crate::buffer_pool::TexturePool;
-use crate::dynamic_transforms::DynamicTransforms;
+use crate::dynamic_transforms::ChunkBuffers;
 use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::pipelines::{MultiplyPipelines, ShapePipeline};
 use crate::surface::Surface;
@@ -1211,7 +1211,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     commands: CommandList,
     descriptors: &'encoder Descriptors,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
-    dynamic_transforms: &'encoder DynamicTransforms,
+    chunk_buffers: &'encoder ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     meshes: &'encoder Vec<Mesh>,
     quality: StageQuality,
@@ -1223,7 +1223,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     WgpuCommandHandler::new(
         descriptors,
         staging_belt,
-        dynamic_transforms,
+        chunk_buffers,
         draw_encoder,
         meshes,
         quality,
@@ -1243,7 +1243,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     nearest_layer: LayerRef<'encoder>,
     meshes: &'encoder Vec<Mesh>,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
-    dynamic_transforms: &'encoder DynamicTransforms,
+    chunk_buffers: &'encoder ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     texture_pool: &'encoder mut TexturePool,
     emulate_lines: bool,
@@ -1266,7 +1266,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     fn new(
         descriptors: &'encoder Descriptors,
         staging_belt: &'encoder mut wgpu::util::StagingBelt,
-        dynamic_transforms: &'encoder DynamicTransforms,
+        chunk_buffers: &'encoder ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'encoder Vec<Mesh>,
         quality: StageQuality,
@@ -1288,17 +1288,17 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             nearest_layer,
             meshes,
             staging_belt,
-            dynamic_transforms,
+            chunk_buffers,
             draw_encoder,
             texture_pool,
             emulate_lines,
 
-            lists: dynamic_transforms.take_lists(),
+            lists: chunk_buffers.take_lists(),
             chunk_start: ListLengths::default(),
             scissor: None,
             needs_stencil: false,
             num_masks: 0,
-            batch: dynamic_transforms.take_batch(),
+            batch: chunk_buffers.take_batch(),
             masked: None,
             atlas_layers: VecDeque::new(),
         }
@@ -1312,8 +1312,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         self.finish_masked_block();
         self.flush_batch();
         self.flush_current();
-        self.dynamic_transforms
-            .return_batch(mem::take(&mut self.batch));
+        self.chunk_buffers.return_batch(mem::take(&mut self.batch));
         mem::take(&mut self.lists)
     }
 
@@ -1636,12 +1635,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         if !fits(
             self.lists.transforms.len() - start.transforms,
             size_of::<Transforms>(),
-            &self.dynamic_transforms.buffer,
+            &self.chunk_buffers.buffer,
         ) || quad.is_some()
             && !fits(
                 self.lists.quads.len() - start.quads,
                 quad_size,
-                &self.dynamic_transforms.vertex_buffer,
+                &self.chunk_buffers.vertex_buffer,
             )
         {
             self.flush_current();
@@ -1907,7 +1906,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             self.meshes,
             commands,
             self.staging_belt,
-            self.dynamic_transforms,
+            self.chunk_buffers,
             self.draw_encoder,
             LayerRef::None,
             self.texture_pool,
@@ -2094,7 +2093,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.meshes,
             commands,
             self.staging_belt,
-            self.dynamic_transforms,
+            self.chunk_buffers,
             self.draw_encoder,
             target_layer,
             self.texture_pool,
@@ -2358,7 +2357,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.meshes,
             maskee_commands,
             self.staging_belt,
-            self.dynamic_transforms,
+            self.chunk_buffers,
             self.draw_encoder,
             LayerRef::None,
             self.texture_pool,
@@ -2373,7 +2372,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.meshes,
             mask_commands,
             self.staging_belt,
-            self.dynamic_transforms,
+            self.chunk_buffers,
             self.draw_encoder,
             LayerRef::None,
             self.texture_pool,

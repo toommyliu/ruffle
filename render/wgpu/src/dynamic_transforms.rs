@@ -6,7 +6,7 @@ use std::mem;
 
 const MAX_TRANSFORMS_BYTES: u64 = 64 << 10;
 
-pub struct DynamicTransforms {
+pub struct ChunkBuffers {
     pub buffer: wgpu::Buffer,
     pub vertex_buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
@@ -23,7 +23,7 @@ pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
         / size_of::<Transforms>() as u64
 }
 
-impl DynamicTransforms {
+impl ChunkBuffers {
     pub fn new(descriptors: &Descriptors) -> Self {
         let buffer = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
