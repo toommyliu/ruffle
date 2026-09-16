@@ -1,4 +1,4 @@
-use super::chunk::{Chunk, ChunkBlendMode, DrawCommand, LayerRect};
+use super::chunk::{Chunk, ChunkBlendMode, DrawCommand, DrawTexture, LayerRect};
 use super::mask::MaskState;
 use super::target::PoolOrArcTexture;
 use crate::backend::RenderTargetMode;
@@ -956,17 +956,28 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             reads_below: self.reads_below(blend),
             ..self.quad_footprint(&matrix)
         };
+        let binds = as_texture(&bitmap)
+            .bind_group(
+                false,
+                smoothing,
+                &self.descriptors.device,
+                &self.descriptors.bind_layouts.bitmap,
+                bitmap.clone(),
+                &self.descriptors.bitmap_samplers,
+            )
+            .bind_group
+            .clone();
         self.add_to_current_with_vertices(
             matrix,
             transform.tz,
             transform.color_transform,
             Some(vertices),
             footprint,
-            |instances, vertex_offset| DrawCommand::RenderBitmap {
-                bitmap,
+            |instances, vertex_offset| DrawCommand::RenderTexture {
+                binds,
+                _texture: DrawTexture::Bitmap { _handle: bitmap },
                 instances,
                 vertex_offset,
-                smoothing,
                 blend_mode: blend,
                 render_stage3d: false,
             },
@@ -1257,7 +1268,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 reads_below,
             },
             |instances, vertex_offset| DrawCommand::RenderTexture {
-                _texture: texture,
+                _texture: DrawTexture::Layer { _texture: texture },
+                render_stage3d: false,
                 binds,
                 instances,
                 vertex_offset,
@@ -1434,7 +1446,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     transform.color_transform,
                     footprint,
                     |instances| DrawCommand::RenderTexture {
-                        _texture: Arc::new(texture),
+                        _texture: DrawTexture::Layer {
+                            _texture: Arc::new(texture),
+                        },
+                        render_stage3d: false,
                         binds: bind_group,
                         instances,
                         vertex_offset: None,
@@ -1514,16 +1529,27 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             );
         }
         let footprint = self.quad_footprint(&matrix);
+        let binds = as_texture(&bitmap)
+            .bind_group(
+                false,
+                false,
+                &self.descriptors.device,
+                &self.descriptors.bind_layouts.bitmap,
+                bitmap.clone(),
+                &self.descriptors.bitmap_samplers,
+            )
+            .bind_group
+            .clone();
         self.add_to_current(
             matrix,
             transform.tz,
             transform.color_transform,
             footprint,
-            |instances| DrawCommand::RenderBitmap {
-                bitmap,
+            |instances| DrawCommand::RenderTexture {
+                binds,
+                _texture: DrawTexture::Bitmap { _handle: bitmap },
                 instances,
                 vertex_offset: None,
-                smoothing: false,
                 blend_mode: DirectBlend::NORMAL,
                 render_stage3d: true,
             },

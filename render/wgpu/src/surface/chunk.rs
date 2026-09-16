@@ -3,7 +3,7 @@ use super::target::PoolOrArcTexture;
 use crate::blend::{ComplexBlend, DirectBlend};
 use crate::mesh::{DrawType, as_mesh};
 use crate::pipelines::{MultiplyPipelines, ShapePipeline};
-use crate::{Descriptors, MaskMode, Pipelines, PosColorVertex, PosUvVertex, PosVertex, as_texture};
+use crate::{Descriptors, MaskMode, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion};
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
@@ -116,29 +116,21 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
 
         match command {
-            DrawCommand::RenderBitmap {
-                bitmap,
-                instances,
-                vertex_offset,
-                smoothing,
-                blend_mode,
-                render_stage3d,
-            } => self.render_bitmap(
-                render_pass,
-                bitmap,
-                instances,
-                *smoothing,
-                *blend_mode,
-                *render_stage3d,
-                *vertex_offset,
-            ),
             DrawCommand::RenderTexture {
                 _texture,
+                render_stage3d,
                 binds,
                 instances,
                 vertex_offset,
                 blend_mode,
-            } => self.render_texture(render_pass, instances, *vertex_offset, binds, *blend_mode),
+            } => self.render_texture(
+                render_pass,
+                instances,
+                *vertex_offset,
+                binds,
+                *blend_mode,
+                *render_stage3d,
+            ),
             DrawCommand::RenderShape {
                 shape,
                 instances,
@@ -277,52 +269,6 @@ impl<'encoder> CommandRenderer<'encoder> {
         render_pass.draw_indexed(indices, base_vertex, instances.clone());
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_bitmap(
-        &mut self,
-        render_pass: &mut wgpu::RenderPass<'encoder>,
-        bitmap: &'encoder BitmapHandle,
-        instances: &Range<u32>,
-        smoothing: bool,
-        blend_mode: DirectBlend,
-        render_stage3d: bool,
-        vertex_offset: Option<wgpu::BufferAddress>,
-    ) {
-        let texture = as_texture(bitmap);
-
-        let descriptors = self.descriptors;
-        let bind = texture.bind_group(
-            false,
-            smoothing,
-            &descriptors.device,
-            &descriptors.bind_layouts.bitmap,
-            bitmap.clone(),
-            &descriptors.bitmap_samplers,
-        );
-        self.prep_bitmap(render_pass, &bind.bind_group, blend_mode, render_stage3d);
-
-        let (vertex_buffer, vertex_offset) = match vertex_offset {
-            Some(vertex_offset) => (self.dynamic_vertex_buffer, vertex_offset),
-            None => (&descriptors.quad.vertices_pos_uv, 0),
-        };
-
-        let second = self.second_step(blend_mode).map(|second| &second.bitmap);
-        for pipeline in std::iter::once(None).chain(second.map(Some)) {
-            if let Some(pipeline) = pipeline {
-                self.set_shape_pipeline(render_pass, pipeline);
-            }
-            self.draw::<PosUvVertex>(
-                render_pass,
-                vertex_buffer,
-                vertex_offset,
-                &descriptors.quad.indices,
-                wgpu::IndexFormat::Uint32,
-                0..6,
-                instances,
-            );
-        }
-    }
-
     pub fn render_texture(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
@@ -330,8 +276,9 @@ impl<'encoder> CommandRenderer<'encoder> {
         vertex_offset: Option<wgpu::BufferAddress>,
         bind_group: &'encoder wgpu::BindGroup,
         blend_mode: DirectBlend,
+        render_stage3d: bool,
     ) {
-        self.prep_bitmap(render_pass, bind_group, blend_mode, false);
+        self.prep_bitmap(render_pass, bind_group, blend_mode, render_stage3d);
 
         let (vertex_buffer, vertex_offset) = match vertex_offset {
             Some(vertex_offset) => (self.dynamic_vertex_buffer, vertex_offset),
@@ -537,18 +484,17 @@ pub enum ChunkBlendMode {
     Shader(PixelBenderShaderHandle),
 }
 
+#[derive(Clone, Debug)]
+pub enum DrawTexture {
+    Bitmap { _handle: BitmapHandle },
+    Layer { _texture: Arc<PoolOrArcTexture> },
+}
+
 #[derive(Debug)]
 pub enum DrawCommand {
-    RenderBitmap {
-        bitmap: BitmapHandle,
-        instances: Range<u32>,
-        vertex_offset: Option<wgpu::BufferAddress>,
-        smoothing: bool,
-        blend_mode: DirectBlend,
-        render_stage3d: bool,
-    },
     RenderTexture {
-        _texture: Arc<PoolOrArcTexture>,
+        _texture: DrawTexture,
+        render_stage3d: bool,
         binds: wgpu::BindGroup,
         instances: Range<u32>,
         vertex_offset: Option<wgpu::BufferAddress>,
@@ -582,29 +528,16 @@ impl DrawCommand {
     /// A copy for drawing part of the same thing, if it holds nothing that can't be shared.
     pub(super) fn copy_for_part(&self) -> Option<DrawCommand> {
         Some(match self {
-            DrawCommand::RenderBitmap {
-                bitmap,
-                instances,
-                vertex_offset,
-                smoothing,
-                blend_mode,
-                render_stage3d,
-            } => DrawCommand::RenderBitmap {
-                bitmap: bitmap.clone(),
-                instances: instances.clone(),
-                vertex_offset: *vertex_offset,
-                smoothing: *smoothing,
-                blend_mode: *blend_mode,
-                render_stage3d: *render_stage3d,
-            },
             DrawCommand::RenderTexture {
                 _texture,
+                render_stage3d,
                 binds,
                 instances,
                 vertex_offset,
                 blend_mode,
             } => DrawCommand::RenderTexture {
                 _texture: _texture.clone(),
+                render_stage3d: *render_stage3d,
                 binds: binds.clone(),
                 instances: instances.clone(),
                 vertex_offset: *vertex_offset,
@@ -634,12 +567,7 @@ impl DrawCommand {
 
     pub(super) fn set_indices(&mut self, index: u32, offset: Option<wgpu::BufferAddress>) {
         match self {
-            DrawCommand::RenderBitmap {
-                instances,
-                vertex_offset,
-                ..
-            }
-            | DrawCommand::RenderTexture {
+            DrawCommand::RenderTexture {
                 instances,
                 vertex_offset,
                 ..
@@ -658,7 +586,6 @@ impl DrawCommand {
 
     pub fn name(&self) -> &'static str {
         match self {
-            DrawCommand::RenderBitmap { .. } => "render bitmap",
             DrawCommand::RenderShape { .. } => "render shape",
             DrawCommand::RenderTexture { .. } => "render texture",
             DrawCommand::DrawRect { .. } => "draw rect",
