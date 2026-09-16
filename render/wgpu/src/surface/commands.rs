@@ -2,10 +2,10 @@ use super::target::PoolOrArcTexture;
 use crate::backend::RenderTargetMode;
 use crate::blend::{BlendType, ComplexBlend, DirectBlend};
 use crate::buffer_pool::TexturePool;
-use crate::dynamic_transforms::ChunkBuffers;
 use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::pipelines::{MultiplyPipelines, ShapePipeline};
 use crate::surface::Surface;
+use crate::surface::buffers::ChunkBuffers;
 use crate::surface::target::CommandTarget;
 use crate::{
     Descriptors, MaskState, Pipelines, PosColorVertex, PosUvVertex, PosVertex, Transforms,

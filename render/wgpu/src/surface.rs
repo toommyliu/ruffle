@@ -1,13 +1,14 @@
+pub(crate) mod buffers;
 mod commands;
 pub mod target;
 
 use crate::backend::RenderTargetMode;
 use crate::blend::ComplexBlend;
 use crate::buffer_pool::TexturePool;
-use crate::dynamic_transforms::ChunkBuffers;
 use crate::filters::FilterSource;
 use crate::mesh::Mesh;
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
+use crate::surface::buffers::ChunkBuffers;
 use crate::surface::commands::{Chunk, CommandRenderer, DrawCommand, chunk_blends};
 use crate::utils::run_copy_pipeline;
 use crate::{Descriptors, MaskState, Pipelines};
