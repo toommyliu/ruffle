@@ -156,7 +156,7 @@ impl Surface {
                     write_buffer(
                         staging_belt,
                         draw_encoder,
-                        &chunk_buffers.buffer,
+                        &chunk_buffers.transforms,
                         bytemuck::cast_slice(&lists.transforms[transforms]),
                     );
                     write_buffer(

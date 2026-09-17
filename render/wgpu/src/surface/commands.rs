@@ -1635,7 +1635,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         if !fits(
             self.lists.transforms.len() - start.transforms,
             size_of::<Transforms>(),
-            &self.chunk_buffers.buffer,
+            &self.chunk_buffers.transforms,
         ) || quad.is_some()
             && !fits(
                 self.lists.quads.len() - start.quads,
