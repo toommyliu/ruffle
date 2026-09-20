@@ -97,14 +97,17 @@ impl ChunkBufferBuilder {
         transforms_start: usize,
         quads_start: usize,
         transform: Transforms,
-        quad: Option<[PosUvVertex; 4]>,
+        quad: DrawVertices,
     ) -> (u32, Option<wgpu::BufferAddress>) {
         let instances = (self.transforms.len() - transforms_start) as u32;
-        let vertex_offset = quad.map(|quad| {
-            let offset = (self.quads.len() - quads_start) * size_of::<[PosUvVertex; 4]>();
-            self.quads.push(quad);
-            offset as wgpu::BufferAddress
-        });
+        let vertex_offset = match quad {
+            DrawVertices::None => None,
+            DrawVertices::CustomPosUvQuad(quad) => {
+                let offset = (self.quads.len() - quads_start) * size_of::<[PosUvVertex; 4]>();
+                self.quads.push(quad);
+                Some(offset as wgpu::BufferAddress)
+            }
+        };
         self.transforms.push(transform);
         (instances, vertex_offset)
     }
@@ -134,4 +137,11 @@ impl ChunkBufferBuilder {
         }
         super::write_buffer(staging_belt, encoder, &buffers.vertex_buffer, vertices);
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum DrawVertices {
+    #[default]
+    None,
+    CustomPosUvQuad([PosUvVertex; 4]),
 }

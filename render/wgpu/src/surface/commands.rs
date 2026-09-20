@@ -6,7 +6,7 @@ use crate::blend::{BlendType, ComplexBlend, DirectBlend};
 use crate::buffer_pool::TexturePool;
 use crate::mesh::{Mesh, as_mesh};
 use crate::surface::Surface;
-use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers};
+use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawVertices};
 use crate::surface::target::CommandTarget;
 use crate::{Descriptors, PosUvVertex, Transforms, as_texture};
 use ruffle_render::backend::ShapeHandle;
@@ -70,7 +70,7 @@ struct Footprint {
 
 struct PendingDraw {
     transform: Transforms,
-    vertices: Option<[PosUvVertex; 4]>,
+    vertices: DrawVertices,
     command: DrawCommand,
     scissor: Option<PixelRegion>,
 }
@@ -834,7 +834,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             matrix,
             tz,
             color_transform,
-            None,
+            DrawVertices::None,
             footprint,
             |instances, _| command_builder(instances),
         )
@@ -845,7 +845,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         matrix: Matrix,
         tz: f64,
         color_transform: ColorTransform,
-        vertices: Option<&[PosUvVertex]>,
+        vertices: DrawVertices,
         footprint: Footprint,
         command_builder: impl FnOnce(Range<u32>, Option<wgpu::BufferAddress>) -> DrawCommand,
     ) {
@@ -866,11 +866,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         };
         let draw = PendingDraw {
             transform,
-            vertices: vertices.map(|v| {
-                v.try_into()
-                    .expect("Batched draws have a quad's vertices or none")
-            }),
-            command: command_builder(0..0, vertices.map(|_| 0)),
+            vertices,
+            command: command_builder(0..0, None),
             scissor: None,
         };
         if let Some(block) = &mut self.masked {
@@ -892,7 +889,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     fn push_draw(
         &mut self,
         transform: Transforms,
-        quad: Option<[PosUvVertex; 4]>,
+        quad: DrawVertices,
     ) -> (u32, Option<wgpu::BufferAddress>) {
         if !self
             .lists
@@ -924,14 +921,14 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         pixel_snapping.apply(&mut matrix);
         matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
 
-        let vertices: &[PosUvVertex] = {
+        let vertices = {
             let (u0, u1, v0, v1) = (
                 region.x_min as f32 / texture.texture.width() as f32,
                 region.x_max as f32 / texture.texture.width() as f32,
                 region.y_min as f32 / texture.texture.height() as f32,
                 region.y_max as f32 / texture.texture.height() as f32,
             );
-            &[
+            [
                 PosUvVertex::new(0.0, 0.0, u0, v0),
                 PosUvVertex::new(1.0, 0.0, u1, v0),
                 PosUvVertex::new(1.0, 1.0, u1, v1),
@@ -958,7 +955,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             matrix,
             transform.tz,
             transform.color_transform,
-            Some(vertices),
+            DrawVertices::CustomPosUvQuad(vertices),
             footprint,
             |instances, vertex_offset| DrawCommand::RenderTexture {
                 binds,
@@ -1249,7 +1246,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             matrix,
             0.0,
             ColorTransform::default(),
-            Some(&vertices),
+            DrawVertices::CustomPosUvQuad(vertices),
             Footprint {
                 region: footprint,
                 reads_below,
