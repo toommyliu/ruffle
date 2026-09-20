@@ -6,7 +6,7 @@ use crate::blend::{BlendType, ComplexBlend, DirectBlend};
 use crate::buffer_pool::TexturePool;
 use crate::mesh::{Mesh, as_mesh};
 use crate::surface::Surface;
-use crate::surface::buffers::ChunkBuffers;
+use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers};
 use crate::surface::target::CommandTarget;
 use crate::{Descriptors, PosUvVertex, Transforms, as_texture};
 use ruffle_render::backend::ShapeHandle;
@@ -29,24 +29,22 @@ use wgpu_profiler::Scope;
 pub struct ChunkLists {
     pub chunks: Vec<Chunk>,
     pub commands: Vec<DrawCommand>,
-    pub transforms: Vec<Transforms>,
-    pub quads: Vec<[PosUvVertex; 4]>,
+    pub buffers: ChunkBufferBuilder,
 }
 
 impl ChunkLists {
     fn lengths(&self) -> ListLengths {
         ListLengths {
             commands: self.commands.len(),
-            transforms: self.transforms.len(),
-            quads: self.quads.len(),
+            transforms: self.buffers.transforms.len(),
+            quads: self.buffers.quads.len(),
         }
     }
 
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.commands.clear();
-        self.transforms.clear();
-        self.quads.clear();
+        self.buffers.clear();
     }
 }
 
@@ -894,34 +892,22 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         transform: Transforms,
         quad: Option<[PosUvVertex; 4]>,
     ) -> (u32, Option<wgpu::BufferAddress>) {
-        let fits = |count: usize, size: usize, buffer: &wgpu::Buffer| {
-            ((count + 1) * size) as wgpu::BufferAddress <= buffer.size()
-        };
-        let quad_size = size_of::<[PosUvVertex; 4]>();
-        let start = self.chunk_start;
-        if !fits(
-            self.lists.transforms.len() - start.transforms,
-            size_of::<Transforms>(),
-            &self.chunk_buffers.transforms,
-        ) || quad.is_some()
-            && !fits(
-                self.lists.quads.len() - start.quads,
-                quad_size,
-                &self.chunk_buffers.vertex_buffer,
-            )
-        {
+        if !self.lists.buffers.fits(
+            self.chunk_buffers,
+            self.chunk_start.transforms,
+            self.chunk_start.quads,
+            quad.as_ref(),
+        ) {
             self.flush_current();
         }
-        let start = self.chunk_start;
-        let instances = (self.lists.transforms.len() - start.transforms) as u32;
-        let vertex_offset = quad.map(|quad| {
-            let offset = (self.lists.quads.len() - start.quads) * quad_size;
-            self.lists.quads.push(quad);
-            offset as wgpu::BufferAddress
-        });
-        self.lists.transforms.push(transform);
-        (instances, vertex_offset)
+        self.lists.buffers.add_draw(
+            self.chunk_start.transforms,
+            self.chunk_start.quads,
+            transform,
+            quad,
+        )
     }
+
     fn add_bitmap(
         &mut self,
         bitmap: BitmapHandle,

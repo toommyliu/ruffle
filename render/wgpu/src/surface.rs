@@ -153,17 +153,12 @@ impl Surface {
                     transforms,
                     quads,
                 } => {
-                    write_buffer(
+                    lists.buffers.copy_to(
+                        chunk_buffers,
+                        transforms,
+                        quads,
                         staging_belt,
                         draw_encoder,
-                        &chunk_buffers.transforms,
-                        bytemuck::cast_slice(&lists.transforms[transforms]),
-                    );
-                    write_buffer(
-                        staging_belt,
-                        draw_encoder,
-                        &chunk_buffers.vertex_buffer,
-                        bytemuck::cast_slice(&lists.quads[quads]),
                     );
                     let chunk = &lists.commands[commands];
                     let masks_after = chunk

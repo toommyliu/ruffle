@@ -81,3 +81,74 @@ impl ChunkBuffers {
         self.batches.take();
     }
 }
+
+#[derive(Default)]
+pub struct ChunkBufferBuilder {
+    pub(super) transforms: Vec<Transforms>,
+    pub(super) quads: Vec<[PosUvVertex; 4]>,
+}
+impl ChunkBufferBuilder {
+    pub(super) fn clear(&mut self) {
+        self.transforms.clear();
+        self.quads.clear();
+    }
+    pub(super) fn fits(
+        &self,
+        buffers: &ChunkBuffers,
+        transforms_start: usize,
+        quads_start: usize,
+        quad: Option<&[PosUvVertex; 4]>,
+    ) -> bool {
+        let fits = |count: usize, size: usize, buffer: &wgpu::Buffer| {
+            ((count + 1) * size) as wgpu::BufferAddress <= buffer.size()
+        };
+        let quad_size = size_of::<[PosUvVertex; 4]>();
+        fits(
+            self.transforms.len() - transforms_start,
+            size_of::<Transforms>(),
+            &buffers.transforms,
+        ) && (quad.is_none()
+            || fits(
+                self.quads.len() - quads_start,
+                quad_size,
+                &buffers.vertex_buffer,
+            ))
+    }
+    pub(super) fn add_draw(
+        &mut self,
+        transforms_start: usize,
+        quads_start: usize,
+        transform: Transforms,
+        quad: Option<[PosUvVertex; 4]>,
+    ) -> (u32, Option<wgpu::BufferAddress>) {
+        let instances = (self.transforms.len() - transforms_start) as u32;
+        let vertex_offset = quad.map(|quad| {
+            let offset = (self.quads.len() - quads_start) * size_of::<[PosUvVertex; 4]>();
+            self.quads.push(quad);
+            offset as wgpu::BufferAddress
+        });
+        self.transforms.push(transform);
+        (instances, vertex_offset)
+    }
+    pub(super) fn copy_to(
+        &self,
+        buffers: &ChunkBuffers,
+        transforms: std::ops::Range<usize>,
+        quads: std::ops::Range<usize>,
+        staging_belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        super::write_buffer(
+            staging_belt,
+            encoder,
+            &buffers.transforms,
+            bytemuck::cast_slice(&self.transforms[transforms]),
+        );
+        super::write_buffer(
+            staging_belt,
+            encoder,
+            &buffers.vertex_buffer,
+            bytemuck::cast_slice(&self.quads[quads]),
+        );
+    }
+}
