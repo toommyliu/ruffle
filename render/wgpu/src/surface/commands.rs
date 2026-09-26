@@ -6,7 +6,7 @@ use crate::blend::{BlendType, ComplexBlend, DirectBlend};
 use crate::buffer_pool::TexturePool;
 use crate::mesh::{Mesh, as_mesh};
 use crate::surface::Surface;
-use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawVertices};
+use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
 use crate::surface::target::CommandTarget;
 use crate::{Descriptors, PosUvVertex, Transforms, as_texture};
 use ruffle_render::backend::ShapeHandle;
@@ -641,10 +641,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     }
 
     fn push_pending(&mut self, draw: PendingDraw) {
-        let (index, offset) = self.push_draw(draw.transform, draw.vertices);
+        let offsets = self.push_draw(draw.transform, draw.vertices);
         self.set_scissor(draw.scissor);
         let mut command = draw.command;
-        command.set_indices(index, offset);
+        command.set_indices(offsets);
         self.push_command(command);
     }
 
@@ -886,11 +886,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         }
     }
 
-    fn push_draw(
-        &mut self,
-        transform: Transforms,
-        quad: DrawVertices,
-    ) -> (u32, Option<wgpu::BufferAddress>) {
+    fn push_draw(&mut self, transform: Transforms, quad: DrawVertices) -> DrawOffsets {
         if !self
             .lists
             .buffers

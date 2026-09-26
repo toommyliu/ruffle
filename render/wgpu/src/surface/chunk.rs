@@ -1,3 +1,4 @@
+use super::buffers::DrawOffsets;
 use super::mask::MaskState;
 use super::target::PoolOrArcTexture;
 use crate::blend::{ComplexBlend, DirectBlend};
@@ -565,21 +566,21 @@ impl DrawCommand {
         })
     }
 
-    pub(super) fn set_indices(&mut self, index: u32, offset: Option<wgpu::BufferAddress>) {
+    pub(super) fn set_indices(&mut self, offsets: DrawOffsets) {
         match self {
             DrawCommand::RenderTexture {
                 instances,
                 vertex_offset,
                 ..
             } => {
-                *instances = index..index + 1;
-                *vertex_offset = offset;
+                *instances = offsets.instances;
+                *vertex_offset = offsets.vertex_offset;
             }
             DrawCommand::RenderAlphaMask { instances, .. }
             | DrawCommand::RenderShape { instances, .. }
             | DrawCommand::DrawRect { instances }
             | DrawCommand::DrawLine { instances }
-            | DrawCommand::DrawLineRect { instances } => *instances = index..index + 1,
+            | DrawCommand::DrawLineRect { instances } => *instances = offsets.instances,
             DrawCommand::SetMask(_) | DrawCommand::Scissor(_) => {}
         }
     }

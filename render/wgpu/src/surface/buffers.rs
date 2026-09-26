@@ -98,7 +98,7 @@ impl ChunkBufferBuilder {
         quads_start: usize,
         transform: Transforms,
         quad: DrawVertices,
-    ) -> (u32, Option<wgpu::BufferAddress>) {
+    ) -> DrawOffsets {
         let instances = (self.transforms.len() - transforms_start) as u32;
         let vertex_offset = match quad {
             DrawVertices::None => None,
@@ -109,7 +109,10 @@ impl ChunkBufferBuilder {
             }
         };
         self.transforms.push(transform);
-        (instances, vertex_offset)
+        DrawOffsets {
+            instances: instances..instances + 1,
+            vertex_offset,
+        }
     }
     pub(super) fn copy_to(
         &self,
@@ -144,4 +147,10 @@ pub enum DrawVertices {
     #[default]
     None,
     CustomPosUvQuad([PosUvVertex; 4]),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrawOffsets {
+    pub instances: std::ops::Range<u32>,
+    pub vertex_offset: Option<wgpu::BufferAddress>,
 }
