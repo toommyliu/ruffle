@@ -202,3 +202,13 @@ pub struct DrawOffsets {
     pub buffers: DrawBuffers,
     pub indices: Range<u32>,
 }
+
+impl DrawBuffers {
+    pub(super) fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Quad, Self::Quad) | (Self::Chunk, Self::Chunk) => true,
+            (Self::Mesh(a), Self::Mesh(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0),
+            _ => false,
+        }
+    }
+}

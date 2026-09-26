@@ -370,6 +370,29 @@ pub enum DrawCommand {
     Scissor(PixelRegion),
 }
 impl DrawCommand {
+    pub fn try_merge(&mut self, other: &Self) -> bool {
+        let (
+            Self::Draw { material, offsets },
+            Self::Draw {
+                material: next,
+                offsets: other,
+            },
+        ) = (self, other)
+        else {
+            return false;
+        };
+        if offsets.instances.end != other.instances.start
+            || offsets.vertices != other.vertices
+            || offsets.indices != other.indices
+            || !offsets.buffers.same_as(&other.buffers)
+            || !material.can_instance_with(next)
+        {
+            return false;
+        }
+        offsets.instances.end = other.instances.end;
+        true
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Draw { material, .. } => match material {
@@ -381,6 +404,41 @@ impl DrawCommand {
             },
             Self::SetMask(_) => "set mask state",
             Self::Scissor(_) => "scissor",
+        }
+    }
+}
+
+impl DrawMaterial {
+    fn can_instance_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Color(DirectBlend::Trivial(a)), Self::Color(DirectBlend::Trivial(b))) => a == b,
+            (Self::Line, Self::Line) => true,
+            (
+                Self::Gradient {
+                    binds: a,
+                    blend: DirectBlend::Trivial(ab),
+                },
+                Self::Gradient {
+                    binds: b,
+                    blend: DirectBlend::Trivial(bb),
+                },
+            ) => a == b && ab == bb,
+            (
+                Self::Texture {
+                    binds: a,
+                    blend: DirectBlend::Trivial(ab),
+                    stage3d: a3,
+                    ..
+                },
+                Self::Texture {
+                    binds: b,
+                    blend: DirectBlend::Trivial(bb),
+                    stage3d: b3,
+                    ..
+                },
+            ) => a == b && ab == bb && a3 == b3,
+            (Self::AlphaMask { binds: a, .. }, Self::AlphaMask { binds: b, .. }) => a == b,
+            _ => false,
         }
     }
 }

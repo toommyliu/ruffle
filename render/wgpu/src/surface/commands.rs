@@ -714,6 +714,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     }
 
     fn push_command(&mut self, command: DrawCommand) {
+        if !crate::stats::sequential_draws()
+            && let Some(previous) = self.lists.commands[self.chunk_start.commands..].last_mut()
+            && previous.try_merge(&command)
+        {
+            return;
+        }
         self.lists.commands.push(command);
     }
 
