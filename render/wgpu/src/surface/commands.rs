@@ -19,7 +19,6 @@ use ruffle_render::transform::Transform;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::mem;
-use std::ops::Range;
 use std::sync::Arc;
 use swf::{BlendMode, Color, ColorTransform, Twips};
 use wgpu::Backend;
@@ -828,7 +827,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         tz: f64,
         color_transform: ColorTransform,
         footprint: Footprint,
-        command_builder: impl FnOnce(Range<u32>) -> DrawCommand,
+        command_builder: impl FnOnce(DrawOffsets) -> DrawCommand,
     ) {
         self.add_to_current_with_vertices(
             matrix,
@@ -836,7 +835,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             color_transform,
             DrawVertices::None,
             footprint,
-            |instances, _| command_builder(instances),
+            command_builder,
         )
     }
 
@@ -847,7 +846,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         color_transform: ColorTransform,
         vertices: DrawVertices,
         footprint: Footprint,
-        command_builder: impl FnOnce(Range<u32>, Option<wgpu::BufferAddress>) -> DrawCommand,
+        command_builder: impl FnOnce(DrawOffsets) -> DrawCommand,
     ) {
         let transform = Transforms {
             world_matrix: [
@@ -867,7 +866,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         let draw = PendingDraw {
             transform,
             vertices,
-            command: command_builder(0..0, None),
+            command: command_builder(DrawOffsets::default()),
             scissor: None,
         };
         if let Some(block) = &mut self.masked {
@@ -953,13 +952,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             transform.color_transform,
             DrawVertices::CustomPosUvQuad(vertices),
             footprint,
-            |instances, vertex_offset| DrawCommand::RenderTexture {
+            |offsets| DrawCommand::RenderTexture {
                 binds,
                 _texture: DrawTexture::Bitmap { _handle: bitmap },
-                offsets: DrawOffsets {
-                    instances,
-                    vertex_offset,
-                },
+                offsets,
                 blend_mode: blend,
                 render_stage3d: false,
             },
@@ -976,9 +972,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             transform.tz,
             transform.color_transform,
             footprint,
-            |instances| DrawCommand::RenderShape {
+            |offsets| DrawCommand::RenderShape {
                 shape,
-                instances,
+                instances: offsets.instances,
                 blend,
             },
         );
@@ -1249,14 +1245,11 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 region: footprint,
                 reads_below,
             },
-            |instances, vertex_offset| DrawCommand::RenderTexture {
+            |offsets| DrawCommand::RenderTexture {
                 _texture: DrawTexture::Layer { _texture: texture },
                 render_stage3d: false,
                 binds,
-                offsets: DrawOffsets {
-                    instances,
-                    vertex_offset,
-                },
+                offsets,
                 blend_mode: blend,
             },
         );
@@ -1429,16 +1422,13 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     transform.tz,
                     transform.color_transform,
                     footprint,
-                    |instances| DrawCommand::RenderTexture {
+                    |offsets| DrawCommand::RenderTexture {
                         _texture: DrawTexture::Layer {
                             _texture: Arc::new(texture),
                         },
                         render_stage3d: false,
                         binds: bind_group,
-                        offsets: DrawOffsets {
-                            instances,
-                            vertex_offset: None,
-                        },
+                        offsets,
                         blend_mode,
                     },
                 );
@@ -1531,13 +1521,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             transform.tz,
             transform.color_transform,
             footprint,
-            |instances| DrawCommand::RenderTexture {
+            |offsets| DrawCommand::RenderTexture {
                 binds,
                 _texture: DrawTexture::Bitmap { _handle: bitmap },
-                offsets: DrawOffsets {
-                    instances,
-                    vertex_offset: None,
-                },
+                offsets,
                 blend_mode: DirectBlend::NORMAL,
                 render_stage3d: true,
             },
@@ -1555,7 +1542,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             0.0,
             ColorTransform::multiply_from(color),
             footprint,
-            |instances| DrawCommand::DrawRect { instances },
+            |offsets| DrawCommand::DrawRect {
+                instances: offsets.instances,
+            },
         );
     }
 
@@ -1573,7 +1562,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 0.0,
                 ColorTransform::multiply_from(color),
                 footprint,
-                |instances| DrawCommand::DrawLine { instances },
+                |offsets| DrawCommand::DrawLine {
+                    instances: offsets.instances,
+                },
             );
         }
     }
@@ -1592,7 +1583,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 0.0,
                 ColorTransform::multiply_from(color),
                 footprint,
-                |instances| DrawCommand::DrawLineRect { instances },
+                |offsets| DrawCommand::DrawLineRect {
+                    instances: offsets.instances,
+                },
             );
         }
     }
@@ -1686,12 +1679,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             });
 
         let footprint = self.quad_footprint(&matrix);
-        self.add_to_current(matrix, 0.0, Default::default(), footprint, |instances| {
+        self.add_to_current(matrix, 0.0, Default::default(), footprint, |offsets| {
             DrawCommand::RenderAlphaMask {
                 maskee: Box::new(maskee),
                 mask: Box::new(mask),
                 binds,
-                instances,
+                instances: offsets.instances,
             }
         });
     }
