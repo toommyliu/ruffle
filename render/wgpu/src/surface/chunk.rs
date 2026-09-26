@@ -140,8 +140,8 @@ impl<'encoder> CommandRenderer<'encoder> {
                 maskee,
                 mask,
                 binds,
-                instances,
-            } => self.render_alpha_mask(render_pass, maskee, mask, binds, instances),
+                offsets,
+            } => self.render_alpha_mask(render_pass, maskee, mask, binds, offsets),
             DrawCommand::Scissor(region) => render_pass.set_scissor_rect(
                 region.x_min,
                 region.y_min,
@@ -384,7 +384,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         _maskee: &PoolOrArcTexture,
         _mask: &PoolOrArcTexture,
         bind_group: &'encoder wgpu::BindGroup,
-        instances: &Range<u32>,
+        offsets: &'encoder DrawOffsets,
     ) {
         if cfg!(feature = "render_debug_labels") {
             render_pass.push_debug_group("render_alpha_mask");
@@ -392,15 +392,7 @@ impl<'encoder> CommandRenderer<'encoder> {
 
         self.prep_alpha_mask(render_pass, bind_group);
 
-        self.draw::<PosVertex>(
-            render_pass,
-            &self.descriptors.quad.vertex_buffer,
-            self.descriptors.quad.vertices_pos.start,
-            &self.descriptors.quad.index_buffer,
-            wgpu::IndexFormat::Uint32,
-            Quad::INDICES,
-            instances,
-        );
+        self.draw_offsets::<PosVertex>(render_pass, offsets);
 
         if cfg!(feature = "render_debug_labels") {
             render_pass.pop_debug_group();
@@ -499,7 +491,7 @@ pub enum DrawCommand {
         maskee: Box<PoolOrArcTexture>,
         mask: Box<PoolOrArcTexture>,
         binds: wgpu::BindGroup,
-        instances: Range<u32>,
+        offsets: DrawOffsets,
     },
     RenderShape {
         shape: ShapeHandle,
@@ -562,16 +554,17 @@ impl DrawCommand {
         match self {
             DrawCommand::RenderTexture {
                 offsets: current, ..
+            }
+            | DrawCommand::RenderAlphaMask {
+                offsets: current, ..
             } => *current = offsets,
-            DrawCommand::RenderAlphaMask { instances, .. }
-            | DrawCommand::RenderShape { instances, .. }
-            | DrawCommand::DrawRect { instances }
-            | DrawCommand::DrawLine { instances }
-            | DrawCommand::DrawLineRect { instances } => *instances = offsets.instances,
-            DrawCommand::SetMask(_) | DrawCommand::Scissor(_) => {}
+            DrawCommand::DrawRect { instances, .. }
+            | DrawCommand::DrawLine { instances, .. }
+            | DrawCommand::DrawLineRect { instances, .. }
+            | DrawCommand::RenderShape { instances, .. } => *instances = offsets.instances,
+            DrawCommand::Scissor(_) | DrawCommand::SetMask(_) => {}
         }
     }
-
     pub fn name(&self) -> &'static str {
         match self {
             DrawCommand::RenderShape { .. } => "render shape",

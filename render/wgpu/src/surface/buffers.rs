@@ -104,6 +104,7 @@ impl ChunkBufferBuilder {
         let instances = (self.transforms.len() - transforms_start) as u32;
         let (buffers, vertices) = match vertices {
             DrawVertices::None => (DrawBuffers::Quad, 0..0),
+            DrawVertices::PosQuad => (DrawBuffers::Quad, quad.vertices_pos.clone()),
             DrawVertices::PosUvQuad => (DrawBuffers::Quad, quad.vertices_pos_uv.clone()),
             DrawVertices::CustomPosUvQuad(quad) => {
                 let offset = (self.quads.len() - quads_start) * size_of::<[PosUvVertex; 4]>();
@@ -153,6 +154,7 @@ impl ChunkBufferBuilder {
 pub enum DrawVertices {
     #[default]
     None,
+    PosQuad,
     PosUvQuad,
     CustomPosUvQuad([PosUvVertex; 4]),
 }
