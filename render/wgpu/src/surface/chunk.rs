@@ -1,4 +1,4 @@
-use super::buffers::DrawOffsets;
+use super::buffers::{DrawBuffers, DrawOffsets};
 use super::mask::MaskState;
 use super::target::PoolOrArcTexture;
 use crate::blend::{ComplexBlend, DirectBlend};
@@ -124,14 +124,7 @@ impl<'encoder> CommandRenderer<'encoder> {
                 binds,
                 offsets,
                 blend_mode,
-            } => self.render_texture(
-                render_pass,
-                &offsets.instances,
-                offsets.vertices.as_ref().map(|range| range.start),
-                binds,
-                *blend_mode,
-                *render_stage3d,
-            ),
+            } => self.render_texture(render_pass, offsets, binds, *blend_mode, *render_stage3d),
             DrawCommand::RenderShape {
                 shape,
                 instances,
@@ -273,37 +266,40 @@ impl<'encoder> CommandRenderer<'encoder> {
     pub fn render_texture(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
-        instances: &Range<u32>,
-        vertex_offset: Option<wgpu::BufferAddress>,
+        offsets: &'encoder DrawOffsets,
         bind_group: &'encoder wgpu::BindGroup,
         blend_mode: DirectBlend,
         render_stage3d: bool,
     ) {
         self.prep_bitmap(render_pass, bind_group, blend_mode, render_stage3d);
 
-        let (vertex_buffer, vertex_offset) = match vertex_offset {
-            Some(vertex_offset) => (&self.chunk_buffers.vertex_buffer, vertex_offset),
-            None => (
-                &self.descriptors.quad.vertex_buffer,
-                self.descriptors.quad.vertices_pos_uv.start,
-            ),
-        };
-
         let second = self.second_step(blend_mode).map(|second| &second.bitmap);
         for pipeline in std::iter::once(None).chain(second.map(Some)) {
             if let Some(pipeline) = pipeline {
                 self.set_shape_pipeline(render_pass, pipeline);
             }
-            self.draw::<PosUvVertex>(
-                render_pass,
-                vertex_buffer,
-                vertex_offset,
-                &self.descriptors.quad.index_buffer,
-                wgpu::IndexFormat::Uint32,
-                Quad::INDICES,
-                instances,
-            );
+            self.draw_offsets::<PosUvVertex>(render_pass, offsets);
         }
+    }
+
+    fn draw_offsets<V>(
+        &mut self,
+        render_pass: &mut wgpu::RenderPass<'encoder>,
+        offsets: &'encoder DrawOffsets,
+    ) {
+        let buffer = match offsets.buffers {
+            DrawBuffers::Quad => &self.descriptors.quad.vertex_buffer,
+            DrawBuffers::Chunk => &self.chunk_buffers.vertex_buffer,
+        };
+        self.draw::<V>(
+            render_pass,
+            buffer,
+            offsets.vertices.start,
+            &self.descriptors.quad.index_buffer,
+            wgpu::IndexFormat::Uint32,
+            Quad::INDICES,
+            &offsets.instances,
+        );
     }
 
     pub fn render_shape(

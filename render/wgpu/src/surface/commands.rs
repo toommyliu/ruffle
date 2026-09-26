@@ -879,6 +879,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             self.chunk_start.transforms,
             self.chunk_start.quads,
             transform,
+            &self.descriptors.quad,
             quad,
         )
     }
@@ -1404,7 +1405,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     transform.matrix,
                     transform.tz,
                     transform.color_transform,
-                    DrawVertices::None,
+                    DrawVertices::PosUvQuad,
                     footprint,
                     |offsets| DrawCommand::RenderTexture {
                         _texture: DrawTexture::Layer {
@@ -1504,7 +1505,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             matrix,
             transform.tz,
             transform.color_transform,
-            DrawVertices::None,
+            DrawVertices::PosUvQuad,
             footprint,
             |offsets| DrawCommand::RenderTexture {
                 binds,

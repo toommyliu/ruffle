@@ -1,6 +1,7 @@
-use crate::descriptors::Descriptors;
+use crate::descriptors::{Descriptors, Quad};
 use crate::surface::{ChunkLists, DrawBatch};
 use crate::{PosUvVertex, Transforms};
+use std::ops::Range;
 
 const MAX_TRANSFORMS_BYTES: u64 = 64 << 10;
 
@@ -97,19 +98,25 @@ impl ChunkBufferBuilder {
         transforms_start: usize,
         quads_start: usize,
         transform: Transforms,
-        quad: DrawVertices,
+        quad: &Quad,
+        vertices: DrawVertices,
     ) -> DrawOffsets {
         let instances = (self.transforms.len() - transforms_start) as u32;
-        let vertices = match quad {
-            DrawVertices::None => None,
+        let (buffers, vertices) = match vertices {
+            DrawVertices::None => (DrawBuffers::Quad, 0..0),
+            DrawVertices::PosUvQuad => (DrawBuffers::Quad, quad.vertices_pos_uv.clone()),
             DrawVertices::CustomPosUvQuad(quad) => {
                 let offset = (self.quads.len() - quads_start) * size_of::<[PosUvVertex; 4]>();
                 self.quads.push(quad);
-                Some(offset as u64..(offset + size_of::<[PosUvVertex; 4]>()) as u64)
+                (
+                    DrawBuffers::Chunk,
+                    offset as u64..(offset + size_of::<[PosUvVertex; 4]>()) as u64,
+                )
             }
         };
         self.transforms.push(transform);
         DrawOffsets {
+            buffers,
             instances: instances..instances + 1,
             vertices,
         }
@@ -146,11 +153,20 @@ impl ChunkBufferBuilder {
 pub enum DrawVertices {
     #[default]
     None,
+    PosUvQuad,
     CustomPosUvQuad([PosUvVertex; 4]),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DrawBuffers {
+    #[default]
+    Quad,
+    Chunk,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DrawOffsets {
     pub instances: std::ops::Range<u32>,
-    pub vertices: Option<std::ops::Range<wgpu::BufferAddress>>,
+    pub vertices: Range<wgpu::BufferAddress>,
+    pub buffers: DrawBuffers,
 }
