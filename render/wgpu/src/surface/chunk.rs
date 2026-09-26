@@ -131,7 +131,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             } => self.render_shape(render_pass, shape, instances, *blend),
             DrawCommand::DrawColor { offsets } => self.draw_rect(render_pass, offsets),
             DrawCommand::DrawLine { offsets } => self.draw_lines(render_pass, offsets),
-            DrawCommand::DrawLineRect { offsets } => self.draw_lines(render_pass, offsets),
+
             DrawCommand::SetMask(state) => self.mask_state = *state,
             DrawCommand::RenderAlphaMask {
                 maskee,
@@ -484,9 +484,7 @@ pub enum DrawCommand {
     DrawLine {
         offsets: DrawOffsets,
     },
-    DrawLineRect {
-        offsets: DrawOffsets,
-    },
+
     SetMask(MaskState),
     Scissor(PixelRegion),
 }
@@ -523,9 +521,7 @@ impl DrawCommand {
             DrawCommand::DrawLine { offsets } => DrawCommand::DrawLine {
                 offsets: offsets.clone(),
             },
-            DrawCommand::DrawLineRect { offsets } => DrawCommand::DrawLineRect {
-                offsets: offsets.clone(),
-            },
+
             _ => return None,
         })
     }
@@ -541,8 +537,7 @@ impl DrawCommand {
             | DrawCommand::DrawColor {
                 offsets: current, ..
             }
-            | DrawCommand::DrawLine { offsets: current }
-            | DrawCommand::DrawLineRect { offsets: current } => *current = offsets,
+            | DrawCommand::DrawLine { offsets: current } => *current = offsets,
             DrawCommand::RenderShape { instances, .. } => *instances = offsets.instances,
             DrawCommand::Scissor(_) | DrawCommand::SetMask(_) => {}
         }
@@ -553,7 +548,7 @@ impl DrawCommand {
             DrawCommand::RenderTexture { .. } => "render texture",
             DrawCommand::DrawColor { .. } => "draw color",
             DrawCommand::DrawLine { .. } => "draw line",
-            DrawCommand::DrawLineRect { .. } => "draw line rect",
+
             DrawCommand::SetMask(_) => "set mask state",
             DrawCommand::RenderAlphaMask { .. } => "render alpha mask",
             DrawCommand::Scissor(_) => "scissor",

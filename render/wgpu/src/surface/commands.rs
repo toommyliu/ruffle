@@ -1568,7 +1568,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 ColorTransform::multiply_from(color),
                 DrawVertices::RectLine,
                 footprint,
-                |offsets| DrawCommand::DrawLineRect { offsets },
+                |offsets| DrawCommand::DrawLine { offsets },
             );
         }
     }
