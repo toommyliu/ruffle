@@ -127,7 +127,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             } => self.render_texture(
                 render_pass,
                 &offsets.instances,
-                offsets.vertex_offset,
+                offsets.vertices.as_ref().map(|range| range.start),
                 binds,
                 *blend_mode,
                 *render_stage3d,
