@@ -2,10 +2,9 @@ use super::buffers::{DrawBuffers, DrawOffsets};
 use super::mask::MaskState;
 use super::target::PoolOrArcTexture;
 use crate::blend::{ComplexBlend, DirectBlend};
-use crate::mesh::{DrawType, as_mesh};
+use crate::mesh::as_mesh;
 use crate::pipelines::{MultiplyPipelines, ShapePipeline};
-use crate::{Descriptors, MaskMode, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
-use ruffle_render::backend::ShapeHandle;
+use crate::{Descriptors, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion};
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 use std::ops::Range;
@@ -117,28 +116,23 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
 
         match command {
-            DrawCommand::RenderTexture {
-                _texture,
-                render_stage3d,
-                binds,
-                offsets,
-                blend_mode,
-            } => self.render_texture(render_pass, offsets, binds, *blend_mode, *render_stage3d),
-            DrawCommand::RenderShape {
-                shape,
-                instances,
-                blend,
-            } => self.render_shape(render_pass, shape, instances, *blend),
-            DrawCommand::DrawColor { offsets } => self.draw_rect(render_pass, offsets),
-            DrawCommand::DrawLine { offsets } => self.draw_lines(render_pass, offsets),
-
+            DrawCommand::Draw { material, offsets } => match material {
+                DrawMaterial::Texture {
+                    binds,
+                    blend,
+                    stage3d,
+                    ..
+                } => self.render_texture(render_pass, offsets, binds, *blend, *stage3d),
+                DrawMaterial::Color(blend) => self.draw_color(render_pass, offsets, *blend),
+                DrawMaterial::Gradient { binds, blend } => {
+                    self.draw_gradient(render_pass, offsets, binds, *blend)
+                }
+                DrawMaterial::Line => self.draw_lines(render_pass, offsets),
+                DrawMaterial::AlphaMask { binds, .. } => {
+                    self.render_alpha_mask(render_pass, binds, offsets)
+                }
+            },
             DrawCommand::SetMask(state) => self.mask_state = *state,
-            DrawCommand::RenderAlphaMask {
-                maskee,
-                mask,
-                binds,
-                offsets,
-            } => self.render_alpha_mask(render_pass, maskee, mask, binds, offsets),
             DrawCommand::Scissor(region) => render_pass.set_scissor_rect(
                 region.x_min,
                 region.y_min,
@@ -284,98 +278,52 @@ impl<'encoder> CommandRenderer<'encoder> {
         render_pass: &mut wgpu::RenderPass<'encoder>,
         offsets: &'encoder DrawOffsets,
     ) {
-        let buffer = match offsets.buffers {
-            DrawBuffers::Quad => &self.descriptors.quad.vertex_buffer,
-            DrawBuffers::Chunk => &self.chunk_buffers.vertex_buffer,
+        let quad = &self.descriptors.quad;
+        let (vertex, index, format) = match &offsets.buffers {
+            DrawBuffers::Quad => (
+                &quad.vertex_buffer,
+                &quad.index_buffer,
+                wgpu::IndexFormat::Uint32,
+            ),
+            DrawBuffers::Chunk => (
+                &self.chunk_buffers.vertex_buffer,
+                &quad.index_buffer,
+                wgpu::IndexFormat::Uint32,
+            ),
+            DrawBuffers::Mesh(handle) => {
+                let mesh = as_mesh(handle);
+                (&mesh.vertex_buffer, &mesh.index_buffer, mesh.index_format)
+            }
         };
         self.draw::<V>(
             render_pass,
-            buffer,
+            vertex,
             offsets.vertices.start,
-            &self.descriptors.quad.index_buffer,
-            wgpu::IndexFormat::Uint32,
+            index,
+            format,
             offsets.indices.clone(),
             &offsets.instances,
-        );
+        )
     }
 
-    pub fn render_shape(
+    fn draw_gradient(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
-        shape: &'encoder ShapeHandle,
-        instances: &Range<u32>,
+        offsets: &'encoder DrawOffsets,
+        binds: &'encoder wgpu::BindGroup,
         blend: DirectBlend,
     ) {
-        let mesh = as_mesh(shape);
-        for draw in &mesh.draws {
-            let indices = if self.mask_state.mode != MaskMode::DrawMaskStencil
-                && self.mask_state.mode != MaskMode::ClearMaskStencil
-            {
-                &draw.indices
-            } else {
-                // Omit strokes when drawing a mask stencil.
-                &draw.mask_indices
-            };
-            if indices.is_empty() {
-                continue;
-            }
-
-            match &draw.draw_type {
-                DrawType::Color => {
-                    self.prep_color(render_pass, blend);
-                }
-                DrawType::Gradient { bind_group, .. } => {
-                    self.prep_gradient(render_pass, bind_group, blend);
-                }
-                DrawType::Bitmap { binds, .. } => {
-                    self.prep_bitmap(render_pass, &binds.bind_group, blend, false);
-                }
-            }
-
-            let vertex_offset = if self.descriptors.base_vertex {
-                draw.vertices.start
-            } else {
-                0
-            };
-            let second = self.second_step(blend).map(|second| match &draw.draw_type {
-                DrawType::Color => &second.color,
-                DrawType::Gradient { .. } => &second.gradient,
-                DrawType::Bitmap { .. } => &second.bitmap,
-            });
-            for pipeline in std::iter::once(None).chain(second.map(Some)) {
-                if let Some(pipeline) = pipeline {
-                    self.set_shape_pipeline(render_pass, pipeline);
-                }
-                if let DrawType::Color = draw.draw_type {
-                    self.draw::<PosColorVertex>(
-                        render_pass,
-                        &mesh.vertex_buffer,
-                        vertex_offset,
-                        &mesh.index_buffer,
-                        mesh.index_format,
-                        indices.clone(),
-                        instances,
-                    );
-                } else {
-                    self.draw::<PosUvVertex>(
-                        render_pass,
-                        &mesh.vertex_buffer,
-                        vertex_offset,
-                        &mesh.index_buffer,
-                        mesh.index_format,
-                        indices.clone(),
-                        instances,
-                    );
-                }
-            }
+        self.prep_gradient(render_pass, binds, blend);
+        self.draw_offsets::<PosUvVertex>(render_pass, offsets);
+        if let Some(second) = self.second_step(blend) {
+            self.set_shape_pipeline(render_pass, &second.gradient);
+            self.draw_offsets::<PosUvVertex>(render_pass, offsets);
         }
     }
 
     pub fn render_alpha_mask(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
-        _maskee: &PoolOrArcTexture,
-        _mask: &PoolOrArcTexture,
         bind_group: &'encoder wgpu::BindGroup,
         offsets: &'encoder DrawOffsets,
     ) {
@@ -392,14 +340,19 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
     }
 
-    pub fn draw_rect(
+    fn draw_color(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
         offsets: &'encoder DrawOffsets,
+        blend: DirectBlend,
     ) {
-        self.prep_color(render_pass, DirectBlend::NORMAL);
+        self.prep_color(render_pass, blend);
 
         self.draw_offsets::<PosColorVertex>(render_pass, offsets);
+        if let Some(second) = self.second_step(blend) {
+            self.set_shape_pipeline(render_pass, &second.color);
+            self.draw_offsets::<PosColorVertex>(render_pass, offsets);
+        }
     }
 
     pub fn draw_lines(
@@ -454,100 +407,47 @@ pub enum DrawTexture {
     Layer { _texture: Arc<PoolOrArcTexture> },
 }
 
-#[derive(Debug)]
-pub enum DrawCommand {
-    RenderTexture {
-        _texture: DrawTexture,
-        render_stage3d: bool,
+#[derive(Clone, Debug)]
+pub enum DrawMaterial {
+    Texture {
+        _texture: Option<DrawTexture>,
         binds: wgpu::BindGroup,
-        offsets: DrawOffsets,
-        blend_mode: DirectBlend,
+        blend: DirectBlend,
+        stage3d: bool,
     },
-    RenderAlphaMask {
-        maskee: Box<PoolOrArcTexture>,
-        mask: Box<PoolOrArcTexture>,
+    AlphaMask {
+        _textures: Arc<[PoolOrArcTexture; 2]>,
         binds: wgpu::BindGroup,
-        offsets: DrawOffsets,
     },
-    RenderShape {
-        shape: ShapeHandle,
-        instances: Range<u32>,
+    Color(DirectBlend),
+    Gradient {
+        binds: wgpu::BindGroup,
         blend: DirectBlend,
     },
-    DrawColor {
-        offsets: DrawOffsets,
-    },
-    DrawLine {
-        offsets: DrawOffsets,
-    },
+    Line,
+}
 
+#[derive(Debug)]
+pub enum DrawCommand {
+    Draw {
+        material: DrawMaterial,
+        offsets: DrawOffsets,
+    },
     SetMask(MaskState),
     Scissor(PixelRegion),
 }
-
 impl DrawCommand {
-    /// A copy for drawing part of the same thing, if it holds nothing that can't be shared.
-    pub(super) fn copy_for_part(&self) -> Option<DrawCommand> {
-        Some(match self {
-            DrawCommand::RenderTexture {
-                _texture,
-                render_stage3d,
-                binds,
-                offsets,
-                blend_mode,
-            } => DrawCommand::RenderTexture {
-                _texture: _texture.clone(),
-                render_stage3d: *render_stage3d,
-                binds: binds.clone(),
-                offsets: offsets.clone(),
-                blend_mode: *blend_mode,
-            },
-            DrawCommand::RenderShape {
-                shape,
-                instances,
-                blend,
-            } => DrawCommand::RenderShape {
-                shape: shape.clone(),
-                instances: instances.clone(),
-                blend: *blend,
-            },
-            DrawCommand::DrawColor { offsets } => DrawCommand::DrawColor {
-                offsets: offsets.clone(),
-            },
-            DrawCommand::DrawLine { offsets } => DrawCommand::DrawLine {
-                offsets: offsets.clone(),
-            },
-
-            _ => return None,
-        })
-    }
-
-    pub(super) fn set_indices(&mut self, offsets: DrawOffsets) {
-        match self {
-            DrawCommand::RenderTexture {
-                offsets: current, ..
-            }
-            | DrawCommand::RenderAlphaMask {
-                offsets: current, ..
-            }
-            | DrawCommand::DrawColor {
-                offsets: current, ..
-            }
-            | DrawCommand::DrawLine { offsets: current } => *current = offsets,
-            DrawCommand::RenderShape { instances, .. } => *instances = offsets.instances,
-            DrawCommand::Scissor(_) | DrawCommand::SetMask(_) => {}
-        }
-    }
     pub fn name(&self) -> &'static str {
         match self {
-            DrawCommand::RenderShape { .. } => "render shape",
-            DrawCommand::RenderTexture { .. } => "render texture",
-            DrawCommand::DrawColor { .. } => "draw color",
-            DrawCommand::DrawLine { .. } => "draw line",
-
-            DrawCommand::SetMask(_) => "set mask state",
-            DrawCommand::RenderAlphaMask { .. } => "render alpha mask",
-            DrawCommand::Scissor(_) => "scissor",
+            Self::Draw { material, .. } => match material {
+                DrawMaterial::Texture { .. } => "render texture",
+                DrawMaterial::AlphaMask { .. } => "render alpha mask",
+                DrawMaterial::Color(_) => "draw color",
+                DrawMaterial::Gradient { .. } => "draw gradient",
+                DrawMaterial::Line => "draw line",
+            },
+            Self::SetMask(_) => "set mask state",
+            Self::Scissor(_) => "scissor",
         }
     }
 }

@@ -57,7 +57,11 @@ impl PendingDraw {
             ((index_offset + self.indices.start) / u64::from(index_format.byte_size())) as u32;
         Draw {
             draw_type: self.draw_type.finish(descriptors, uniforms, gradients),
-            vertices: self.vertices.start + vertex_offset..self.vertices.end + vertex_offset,
+            vertices: if descriptors.base_vertex {
+                self.vertices.start + vertex_offset..self.vertices.end + vertex_offset
+            } else {
+                0..self.vertices.end + vertex_offset
+            },
             indices: first..first + self.num_indices,
             mask_indices: first..first + self.num_mask_indices,
         }
@@ -70,6 +74,16 @@ pub struct Draw {
     pub vertices: Range<wgpu::BufferAddress>,
     pub indices: Range<u32>,
     pub mask_indices: Range<u32>,
+}
+
+impl Draw {
+    pub fn indices_for(&self, stencil: bool) -> &Range<u32> {
+        if stencil {
+            &self.mask_indices
+        } else {
+            &self.indices
+        }
+    }
 }
 
 impl PendingDraw {

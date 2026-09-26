@@ -1,12 +1,14 @@
-use super::chunk::{Chunk, ChunkBlendMode, DrawCommand, DrawTexture, LayerRect};
-use super::mask::MaskState;
+use super::chunk::{Chunk, ChunkBlendMode, DrawCommand, DrawMaterial, DrawTexture, LayerRect};
+use super::mask::{MaskMode, MaskState};
 use super::target::PoolOrArcTexture;
 use crate::backend::RenderTargetMode;
 use crate::blend::{BlendType, ComplexBlend, DirectBlend};
 use crate::buffer_pool::TexturePool;
-use crate::mesh::{Mesh, as_mesh};
+use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::surface::Surface;
-use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
+use crate::surface::buffers::{
+    ChunkBufferBuilder, ChunkBuffers, DrawBuffers, DrawOffsets, DrawVertices,
+};
 use crate::surface::target::CommandTarget;
 use crate::{Descriptors, PosUvVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
@@ -67,10 +69,22 @@ struct Footprint {
     reads_below: bool,
 }
 
+#[derive(Clone)]
+enum PendingGeometry {
+    Quad {
+        vertices: DrawVertices,
+        material: DrawMaterial,
+    },
+    Shape {
+        shape: ShapeHandle,
+        blend: DirectBlend,
+        stencil: bool,
+    },
+}
+
 struct PendingDraw {
     transform: Transform,
-    vertices: DrawVertices,
-    command: DrawCommand,
+    geometry: PendingGeometry,
     scissor: Option<PixelRegion>,
 }
 
@@ -246,7 +260,13 @@ impl DrawBatch {
         };
         if let ([region], BatchItem::Draw(draw)) = (regions, &item)
             && !region.is_empty()
-            && !matches!(draw.command, DrawCommand::RenderAlphaMask { .. })
+            && !matches!(
+                draw.geometry,
+                PendingGeometry::Quad {
+                    material: DrawMaterial::AlphaMask { .. },
+                    ..
+                }
+            )
         {
             return self.add_draw_by_tiles(*region, reads_below, item);
         }
@@ -443,11 +463,7 @@ impl DrawBatch {
             entry.copies.extend(reads_below.then_some(part));
             entry.items.push(BatchItem::Draw(PendingDraw {
                 transform: draw.transform.clone(),
-                vertices: draw.vertices,
-                command: draw
-                    .command
-                    .copy_for_part()
-                    .expect("only parts of commands that can be copied"),
+                geometry: draw.geometry.clone(),
                 scissor: Some(part),
             }));
         }
@@ -640,11 +656,61 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     }
 
     fn push_pending(&mut self, draw: PendingDraw) {
-        let offsets = self.push_draw(draw.transform, draw.vertices);
+        if !self
+            .lists
+            .buffers
+            .transform_fits(self.chunk_buffers, self.chunk_start.transforms)
+        {
+            self.flush_current();
+        }
+        let instance = self
+            .lists
+            .buffers
+            .add_transform(self.chunk_start.transforms, draw.transform);
         self.set_scissor(draw.scissor);
-        let mut command = draw.command;
-        command.set_indices(offsets);
-        self.push_command(command);
+        match draw.geometry {
+            PendingGeometry::Quad { vertices, material } => {
+                let offsets = self.lists.buffers.add_draw(
+                    self.chunk_start.quads,
+                    instance,
+                    &self.descriptors.quad,
+                    vertices,
+                );
+                self.push_command(DrawCommand::Draw { material, offsets });
+            }
+            PendingGeometry::Shape {
+                shape,
+                blend,
+                stencil,
+            } => {
+                for draw in &as_mesh(&shape).draws {
+                    let indices = draw.indices_for(stencil);
+                    if indices.is_empty() {
+                        continue;
+                    }
+                    let material = match &draw.draw_type {
+                        DrawType::Color => DrawMaterial::Color(blend),
+                        DrawType::Gradient { bind_group } => DrawMaterial::Gradient {
+                            binds: bind_group.clone(),
+                            blend,
+                        },
+                        DrawType::Bitmap { binds } => DrawMaterial::Texture {
+                            _texture: None,
+                            binds: binds.bind_group.clone(),
+                            blend,
+                            stage3d: false,
+                        },
+                    };
+                    let offsets = DrawOffsets {
+                        instances: instance..instance + 1,
+                        vertices: draw.vertices.clone(),
+                        indices: indices.clone(),
+                        buffers: DrawBuffers::Mesh(shape.clone()),
+                    };
+                    self.push_command(DrawCommand::Draw { material, offsets });
+                }
+            }
+        }
     }
 
     fn push_command(&mut self, command: DrawCommand) {
@@ -823,23 +889,13 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
     fn add_to_current(
         &mut self,
-        matrix: Matrix,
-        tz: f64,
-        color_transform: ColorTransform,
-        vertices: DrawVertices,
+        transform: Transform,
         footprint: Footprint,
-        command_builder: impl FnOnce(DrawOffsets) -> DrawCommand,
+        geometry: PendingGeometry,
     ) {
-        let transform = Transform {
-            matrix,
-            tz,
-            color_transform,
-            perspective_projection: None,
-        };
         let draw = PendingDraw {
             transform,
-            vertices,
-            command: command_builder(DrawOffsets::default()),
+            geometry,
             scissor: None,
         };
         if let Some(block) = &mut self.masked {
@@ -856,26 +912,6 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 BatchItem::Draw(draw),
             );
         }
-    }
-
-    fn push_draw(&mut self, transform: Transform, quad: DrawVertices) -> DrawOffsets {
-        if !self
-            .lists
-            .buffers
-            .transform_fits(self.chunk_buffers, self.chunk_start.transforms)
-        {
-            self.flush_current();
-        }
-        let instance = self
-            .lists
-            .buffers
-            .add_transform(self.chunk_start.transforms, transform);
-        self.lists.buffers.add_draw(
-            self.chunk_start.quads,
-            instance,
-            &self.descriptors.quad,
-            quad,
-        )
     }
 
     fn add_bitmap(
@@ -928,36 +964,47 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             .bind_group
             .clone();
         self.add_to_current(
-            matrix,
-            transform.tz,
-            transform.color_transform,
-            vertices,
+            Transform {
+                matrix,
+                ..transform
+            },
             footprint,
-            |offsets| DrawCommand::RenderTexture {
-                binds,
-                _texture: DrawTexture::Bitmap { _handle: bitmap },
-                offsets,
-                blend_mode: blend,
-                render_stage3d: false,
+            PendingGeometry::Quad {
+                vertices,
+                material: DrawMaterial::Texture {
+                    binds,
+                    _texture: Some(DrawTexture::Bitmap { _handle: bitmap }),
+                    blend,
+                    stage3d: false,
+                },
             },
         );
     }
 
     fn add_shape(&mut self, shape: ShapeHandle, transform: Transform, blend: DirectBlend) {
+        let mesh = as_mesh(&shape);
+        let stencil = matches!(
+            self.mask_state.mode,
+            MaskMode::DrawMaskStencil | MaskMode::ClearMaskStencil
+        );
+        if mesh
+            .draws
+            .iter()
+            .all(|draw| draw.indices_for(stencil).is_empty())
+        {
+            return;
+        }
         let footprint = Footprint {
-            region: self.footprint(&transform.matrix, as_mesh(&shape).bounds),
+            region: self.footprint(&transform.matrix, mesh.bounds),
             reads_below: self.reads_below(blend),
         };
         self.add_to_current(
-            transform.matrix,
-            transform.tz,
-            transform.color_transform,
-            DrawVertices::None,
+            transform,
             footprint,
-            |offsets| DrawCommand::RenderShape {
+            PendingGeometry::Shape {
                 shape,
-                instances: offsets.instances,
                 blend,
+                stencil,
             },
         );
     }
@@ -1219,20 +1266,23 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             block.reads_below = true;
         }
         self.add_to_current(
-            matrix,
-            0.0,
-            ColorTransform::default(),
-            DrawVertices::CustomPosUvQuad(vertices),
+            Transform {
+                matrix,
+                color_transform: ColorTransform::default(),
+                ..Default::default()
+            },
             Footprint {
                 region: footprint,
                 reads_below,
             },
-            |offsets| DrawCommand::RenderTexture {
-                _texture: DrawTexture::Layer { _texture: texture },
-                render_stage3d: false,
-                binds,
-                offsets,
-                blend_mode: blend,
+            PendingGeometry::Quad {
+                vertices: DrawVertices::CustomPosUvQuad(vertices),
+                material: DrawMaterial::Texture {
+                    _texture: Some(DrawTexture::Layer { _texture: texture }),
+                    stage3d: false,
+                    binds,
+                    blend,
+                },
             },
         );
     }
@@ -1400,19 +1450,18 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     reads_below,
                 };
                 self.add_to_current(
-                    transform.matrix,
-                    transform.tz,
-                    transform.color_transform,
-                    DrawVertices::PosUvQuad,
+                    transform,
                     footprint,
-                    |offsets| DrawCommand::RenderTexture {
-                        _texture: DrawTexture::Layer {
-                            _texture: Arc::new(texture),
+                    PendingGeometry::Quad {
+                        vertices: DrawVertices::PosUvQuad,
+                        material: DrawMaterial::Texture {
+                            _texture: Some(DrawTexture::Layer {
+                                _texture: Arc::new(texture),
+                            }),
+                            stage3d: false,
+                            binds: bind_group,
+                            blend: blend_mode,
                         },
-                        render_stage3d: false,
-                        binds: bind_group,
-                        offsets,
-                        blend_mode,
                     },
                 );
             }
@@ -1500,17 +1549,19 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             .bind_group
             .clone();
         self.add_to_current(
-            matrix,
-            transform.tz,
-            transform.color_transform,
-            DrawVertices::PosUvQuad,
+            Transform {
+                matrix,
+                ..transform
+            },
             footprint,
-            |offsets| DrawCommand::RenderTexture {
-                binds,
-                _texture: DrawTexture::Bitmap { _handle: bitmap },
-                offsets,
-                blend_mode: DirectBlend::NORMAL,
-                render_stage3d: true,
+            PendingGeometry::Quad {
+                vertices: DrawVertices::PosUvQuad,
+                material: DrawMaterial::Texture {
+                    binds,
+                    _texture: Some(DrawTexture::Bitmap { _handle: bitmap }),
+                    blend: DirectBlend::NORMAL,
+                    stage3d: true,
+                },
             },
         );
     }
@@ -1522,12 +1573,16 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn draw_rect(&mut self, color: Color, matrix: Matrix) {
         let footprint = self.quad_footprint(&matrix);
         self.add_to_current(
-            matrix,
-            0.0,
-            ColorTransform::multiply_from(color),
-            DrawVertices::PosColorQuad,
+            Transform {
+                matrix,
+                color_transform: ColorTransform::multiply_from(color),
+                ..Default::default()
+            },
             footprint,
-            |offsets| DrawCommand::DrawColor { offsets },
+            PendingGeometry::Quad {
+                vertices: DrawVertices::PosColorQuad,
+                material: DrawMaterial::Color(DirectBlend::NORMAL),
+            },
         );
     }
 
@@ -1541,12 +1596,16 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             matrix.ty += Twips::HALF_PX;
             let footprint = self.quad_footprint(&matrix);
             self.add_to_current(
-                matrix,
-                0.0,
-                ColorTransform::multiply_from(color),
-                DrawVertices::Line,
+                Transform {
+                    matrix,
+                    color_transform: ColorTransform::multiply_from(color),
+                    ..Default::default()
+                },
                 footprint,
-                |offsets| DrawCommand::DrawLine { offsets },
+                PendingGeometry::Quad {
+                    vertices: DrawVertices::Line,
+                    material: DrawMaterial::Line,
+                },
             );
         }
     }
@@ -1561,12 +1620,16 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             matrix.ty += Twips::HALF_PX;
             let footprint = self.quad_footprint(&matrix);
             self.add_to_current(
-                matrix,
-                0.0,
-                ColorTransform::multiply_from(color),
-                DrawVertices::RectLine,
+                Transform {
+                    matrix,
+                    color_transform: ColorTransform::multiply_from(color),
+                    ..Default::default()
+                },
                 footprint,
-                |offsets| DrawCommand::DrawLine { offsets },
+                PendingGeometry::Quad {
+                    vertices: DrawVertices::RectLine,
+                    material: DrawMaterial::Line,
+                },
             );
         }
     }
@@ -1661,16 +1724,18 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
 
         let footprint = self.quad_footprint(&matrix);
         self.add_to_current(
-            matrix,
-            0.0,
-            Default::default(),
-            DrawVertices::PosQuad,
+            Transform {
+                matrix,
+                color_transform: Default::default(),
+                ..Default::default()
+            },
             footprint,
-            |offsets| DrawCommand::RenderAlphaMask {
-                maskee: Box::new(maskee),
-                mask: Box::new(mask),
-                binds,
-                offsets,
+            PendingGeometry::Quad {
+                vertices: DrawVertices::PosQuad,
+                material: DrawMaterial::AlphaMask {
+                    _textures: Arc::new([maskee, mask]),
+                    binds,
+                },
             },
         );
     }
