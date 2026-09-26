@@ -116,22 +116,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
 
         match command {
-            DrawCommand::Draw { material, offsets } => match material {
-                DrawMaterial::Texture {
-                    binds,
-                    blend,
-                    stage3d,
-                    ..
-                } => self.render_texture(render_pass, offsets, binds, *blend, *stage3d),
-                DrawMaterial::Color(blend) => self.draw_color(render_pass, offsets, *blend),
-                DrawMaterial::Gradient { binds, blend } => {
-                    self.draw_gradient(render_pass, offsets, binds, *blend)
-                }
-                DrawMaterial::Line => self.draw_lines(render_pass, offsets),
-                DrawMaterial::AlphaMask { binds, .. } => {
-                    self.render_alpha_mask(render_pass, binds, offsets)
-                }
-            },
+            DrawCommand::Draw { material, offsets } => self.draw(render_pass, material, offsets),
             DrawCommand::SetMask(state) => self.mask_state = *state,
             DrawCommand::Scissor(region) => render_pass.set_scissor_rect(
                 region.x_min,
@@ -154,12 +139,12 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
     }
 
-    pub fn prep_color(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>, blend: DirectBlend) {
+    fn prep_color(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>, blend: DirectBlend) {
         self.set_shape_pipeline(render_pass, self.pipelines.color(blend));
         self.bind_parent_copy(render_pass, blend);
     }
 
-    pub fn prep_lines(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>) {
+    fn prep_lines(&mut self, render_pass: &mut wgpu::RenderPass<'encoder>) {
         if self.needs_stencil {
             self.set_pipeline(
                 render_pass,
@@ -170,7 +155,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
     }
 
-    pub fn prep_gradient(
+    fn prep_gradient(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
         bind_group: &'encoder wgpu::BindGroup,
@@ -181,7 +166,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         self.bind_parent_copy(render_pass, blend);
     }
 
-    pub fn prep_bitmap(
+    fn prep_bitmap(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
         bind_group: &'encoder wgpu::BindGroup,
@@ -203,7 +188,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         self.bind_parent_copy(render_pass, blend);
     }
 
-    pub fn prep_alpha_mask(
+    fn prep_alpha_mask(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
         bind_group: &'encoder wgpu::BindGroup,
@@ -223,63 +208,50 @@ impl<'encoder> CommandRenderer<'encoder> {
         self.set_bind_group(render_pass, bind_group);
     }
 
-    /// `vertex_offset` is in bytes and a whole number of `V`s; `indices` count
-    /// indices from the start of `index_buffer`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw<V>(
+    fn draw(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
-        vertex_buffer: &'encoder wgpu::Buffer,
-        vertex_offset: wgpu::BufferAddress,
-        index_buffer: &'encoder wgpu::Buffer,
-        index_format: wgpu::IndexFormat,
-        indices: std::ops::Range<u32>,
-        instances: &Range<u32>,
-    ) {
-        let (vertices, base_vertex) = if self.descriptors.base_vertex {
-            let base_vertex = vertex_offset / size_of::<V>() as wgpu::BufferAddress;
-            (vertex_buffer.slice(..), base_vertex as i32)
-        } else {
-            (vertex_buffer.slice(vertex_offset..), 0)
-        };
-        if self.vertex_buffer != Some(vertices) {
-            render_pass.set_vertex_buffer(0, vertices);
-            self.vertex_buffer = Some(vertices);
-        }
-        if self.index_buffer != Some((index_buffer, index_format)) {
-            render_pass.set_index_buffer(index_buffer.slice(..), index_format);
-            self.index_buffer = Some((index_buffer, index_format));
-        }
-
-        render_pass.draw_indexed(indices, base_vertex, instances.clone());
-    }
-
-    pub fn render_texture(
-        &mut self,
-        render_pass: &mut wgpu::RenderPass<'encoder>,
+        material: &'encoder DrawMaterial,
         offsets: &'encoder DrawOffsets,
-        bind_group: &'encoder wgpu::BindGroup,
-        blend_mode: DirectBlend,
-        render_stage3d: bool,
     ) {
-        self.prep_bitmap(render_pass, bind_group, blend_mode, render_stage3d);
-
-        let second = self.second_step(blend_mode).map(|second| &second.bitmap);
-        for pipeline in std::iter::once(None).chain(second.map(Some)) {
-            if let Some(pipeline) = pipeline {
-                self.set_shape_pipeline(render_pass, pipeline);
+        let (stride, second) = match material {
+            DrawMaterial::Texture {
+                binds,
+                blend,
+                stage3d,
+                ..
+            } => {
+                self.prep_bitmap(render_pass, binds, *blend, *stage3d);
+                (
+                    size_of::<PosUvVertex>(),
+                    self.second_step(*blend).map(|p| &p.bitmap),
+                )
             }
-            self.draw_offsets::<PosUvVertex>(render_pass, offsets);
-        }
-    }
-
-    fn draw_offsets<V>(
-        &mut self,
-        render_pass: &mut wgpu::RenderPass<'encoder>,
-        offsets: &'encoder DrawOffsets,
-    ) {
+            DrawMaterial::Gradient { binds, blend } => {
+                self.prep_gradient(render_pass, binds, *blend);
+                (
+                    size_of::<PosUvVertex>(),
+                    self.second_step(*blend).map(|p| &p.gradient),
+                )
+            }
+            DrawMaterial::Color(blend) => {
+                self.prep_color(render_pass, *blend);
+                (
+                    size_of::<PosColorVertex>(),
+                    self.second_step(*blend).map(|p| &p.color),
+                )
+            }
+            DrawMaterial::Line => {
+                self.prep_lines(render_pass);
+                (size_of::<PosColorVertex>(), None)
+            }
+            DrawMaterial::AlphaMask { binds, .. } => {
+                self.prep_alpha_mask(render_pass, binds);
+                (size_of::<PosVertex>(), None)
+            }
+        };
         let quad = &self.descriptors.quad;
-        let (vertex, index, format) = match &offsets.buffers {
+        let (vertex_buffer, index_buffer, index_format) = match &offsets.buffers {
             DrawBuffers::Quad => (
                 &quad.vertex_buffer,
                 &quad.index_buffer,
@@ -295,73 +267,34 @@ impl<'encoder> CommandRenderer<'encoder> {
                 (&mesh.vertex_buffer, &mesh.index_buffer, mesh.index_format)
             }
         };
-        self.draw::<V>(
-            render_pass,
-            vertex,
-            offsets.vertices.start,
-            index,
-            format,
+        let (vertices, base_vertex) = if self.descriptors.base_vertex {
+            let base_vertex = offsets.vertices.start / stride as u64;
+            (vertex_buffer.slice(..), base_vertex as i32)
+        } else {
+            (vertex_buffer.slice(offsets.vertices.start..), 0)
+        };
+        if self.vertex_buffer != Some(vertices) {
+            render_pass.set_vertex_buffer(0, vertices);
+            self.vertex_buffer = Some(vertices);
+        }
+        if self.index_buffer != Some((index_buffer, index_format)) {
+            render_pass.set_index_buffer(index_buffer.slice(..), index_format);
+            self.index_buffer = Some((index_buffer, index_format));
+        }
+
+        render_pass.draw_indexed(
             offsets.indices.clone(),
-            &offsets.instances,
-        )
-    }
-
-    fn draw_gradient(
-        &mut self,
-        render_pass: &mut wgpu::RenderPass<'encoder>,
-        offsets: &'encoder DrawOffsets,
-        binds: &'encoder wgpu::BindGroup,
-        blend: DirectBlend,
-    ) {
-        self.prep_gradient(render_pass, binds, blend);
-        self.draw_offsets::<PosUvVertex>(render_pass, offsets);
-        if let Some(second) = self.second_step(blend) {
-            self.set_shape_pipeline(render_pass, &second.gradient);
-            self.draw_offsets::<PosUvVertex>(render_pass, offsets);
+            base_vertex,
+            offsets.instances.clone(),
+        );
+        if let Some(second) = second {
+            self.set_shape_pipeline(render_pass, second);
+            render_pass.draw_indexed(
+                offsets.indices.clone(),
+                base_vertex,
+                offsets.instances.clone(),
+            );
         }
-    }
-
-    pub fn render_alpha_mask(
-        &mut self,
-        render_pass: &mut wgpu::RenderPass<'encoder>,
-        bind_group: &'encoder wgpu::BindGroup,
-        offsets: &'encoder DrawOffsets,
-    ) {
-        if cfg!(feature = "render_debug_labels") {
-            render_pass.push_debug_group("render_alpha_mask");
-        }
-
-        self.prep_alpha_mask(render_pass, bind_group);
-
-        self.draw_offsets::<PosVertex>(render_pass, offsets);
-
-        if cfg!(feature = "render_debug_labels") {
-            render_pass.pop_debug_group();
-        }
-    }
-
-    fn draw_color(
-        &mut self,
-        render_pass: &mut wgpu::RenderPass<'encoder>,
-        offsets: &'encoder DrawOffsets,
-        blend: DirectBlend,
-    ) {
-        self.prep_color(render_pass, blend);
-
-        self.draw_offsets::<PosColorVertex>(render_pass, offsets);
-        if let Some(second) = self.second_step(blend) {
-            self.set_shape_pipeline(render_pass, &second.color);
-            self.draw_offsets::<PosColorVertex>(render_pass, offsets);
-        }
-    }
-
-    pub fn draw_lines(
-        &mut self,
-        render_pass: &mut wgpu::RenderPass<'encoder>,
-        offsets: &'encoder DrawOffsets,
-    ) {
-        self.prep_lines(render_pass);
-        self.draw_offsets::<PosColorVertex>(render_pass, offsets);
     }
 
     pub fn mask_state(&self) -> MaskState {
