@@ -1527,11 +1527,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             matrix,
             0.0,
             ColorTransform::multiply_from(color),
-            DrawVertices::None,
+            DrawVertices::PosColorQuad,
             footprint,
-            |offsets| DrawCommand::DrawRect {
-                instances: offsets.instances,
-            },
+            |offsets| DrawCommand::DrawColor { offsets },
         );
     }
 

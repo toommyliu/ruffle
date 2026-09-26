@@ -130,7 +130,7 @@ impl<'encoder> CommandRenderer<'encoder> {
                 instances,
                 blend,
             } => self.render_shape(render_pass, shape, instances, *blend),
-            DrawCommand::DrawRect { instances } => self.draw_rect(render_pass, instances),
+            DrawCommand::DrawColor { offsets } => self.draw_rect(render_pass, offsets),
             DrawCommand::DrawLine { instances } => self.draw_lines::<false>(render_pass, instances),
             DrawCommand::DrawLineRect { instances } => {
                 self.draw_lines::<true>(render_pass, instances)
@@ -402,19 +402,11 @@ impl<'encoder> CommandRenderer<'encoder> {
     pub fn draw_rect(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
-        instances: &Range<u32>,
+        offsets: &'encoder DrawOffsets,
     ) {
         self.prep_color(render_pass, DirectBlend::NORMAL);
 
-        self.draw::<PosColorVertex>(
-            render_pass,
-            &self.descriptors.quad.vertex_buffer,
-            self.descriptors.quad.vertices_pos_color.start,
-            &self.descriptors.quad.index_buffer,
-            wgpu::IndexFormat::Uint32,
-            Quad::INDICES,
-            instances,
-        );
+        self.draw_offsets::<PosColorVertex>(render_pass, offsets);
     }
 
     pub fn draw_lines<const RECT: bool>(
@@ -498,8 +490,8 @@ pub enum DrawCommand {
         instances: Range<u32>,
         blend: DirectBlend,
     },
-    DrawRect {
-        instances: Range<u32>,
+    DrawColor {
+        offsets: DrawOffsets,
     },
     DrawLine {
         instances: Range<u32>,
@@ -537,8 +529,8 @@ impl DrawCommand {
                 instances: instances.clone(),
                 blend: *blend,
             },
-            DrawCommand::DrawRect { instances } => DrawCommand::DrawRect {
-                instances: instances.clone(),
+            DrawCommand::DrawColor { offsets } => DrawCommand::DrawColor {
+                offsets: offsets.clone(),
             },
             DrawCommand::DrawLine { instances } => DrawCommand::DrawLine {
                 instances: instances.clone(),
@@ -557,9 +549,11 @@ impl DrawCommand {
             }
             | DrawCommand::RenderAlphaMask {
                 offsets: current, ..
+            }
+            | DrawCommand::DrawColor {
+                offsets: current, ..
             } => *current = offsets,
-            DrawCommand::DrawRect { instances, .. }
-            | DrawCommand::DrawLine { instances, .. }
+            DrawCommand::DrawLine { instances, .. }
             | DrawCommand::DrawLineRect { instances, .. }
             | DrawCommand::RenderShape { instances, .. } => *instances = offsets.instances,
             DrawCommand::Scissor(_) | DrawCommand::SetMask(_) => {}
@@ -569,7 +563,7 @@ impl DrawCommand {
         match self {
             DrawCommand::RenderShape { .. } => "render shape",
             DrawCommand::RenderTexture { .. } => "render texture",
-            DrawCommand::DrawRect { .. } => "draw rect",
+            DrawCommand::DrawColor { .. } => "draw color",
             DrawCommand::DrawLine { .. } => "draw line",
             DrawCommand::DrawLineRect { .. } => "draw line rect",
             DrawCommand::SetMask(_) => "set mask state",
