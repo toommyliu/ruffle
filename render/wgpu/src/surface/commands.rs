@@ -956,8 +956,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             |instances, vertex_offset| DrawCommand::RenderTexture {
                 binds,
                 _texture: DrawTexture::Bitmap { _handle: bitmap },
-                instances,
-                vertex_offset,
+                offsets: DrawOffsets {
+                    instances,
+                    vertex_offset,
+                },
                 blend_mode: blend,
                 render_stage3d: false,
             },
@@ -1251,8 +1253,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 _texture: DrawTexture::Layer { _texture: texture },
                 render_stage3d: false,
                 binds,
-                instances,
-                vertex_offset,
+                offsets: DrawOffsets {
+                    instances,
+                    vertex_offset,
+                },
                 blend_mode: blend,
             },
         );
@@ -1431,8 +1435,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                         },
                         render_stage3d: false,
                         binds: bind_group,
-                        instances,
-                        vertex_offset: None,
+                        offsets: DrawOffsets {
+                            instances,
+                            vertex_offset: None,
+                        },
                         blend_mode,
                     },
                 );
@@ -1528,8 +1534,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             |instances| DrawCommand::RenderTexture {
                 binds,
                 _texture: DrawTexture::Bitmap { _handle: bitmap },
-                instances,
-                vertex_offset: None,
+                offsets: DrawOffsets {
+                    instances,
+                    vertex_offset: None,
+                },
                 blend_mode: DirectBlend::NORMAL,
                 render_stage3d: true,
             },

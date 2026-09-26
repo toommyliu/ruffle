@@ -122,13 +122,12 @@ impl<'encoder> CommandRenderer<'encoder> {
                 _texture,
                 render_stage3d,
                 binds,
-                instances,
-                vertex_offset,
+                offsets,
                 blend_mode,
             } => self.render_texture(
                 render_pass,
-                instances,
-                *vertex_offset,
+                &offsets.instances,
+                offsets.vertex_offset,
                 binds,
                 *blend_mode,
                 *render_stage3d,
@@ -497,8 +496,7 @@ pub enum DrawCommand {
         _texture: DrawTexture,
         render_stage3d: bool,
         binds: wgpu::BindGroup,
-        instances: Range<u32>,
-        vertex_offset: Option<wgpu::BufferAddress>,
+        offsets: DrawOffsets,
         blend_mode: DirectBlend,
     },
     RenderAlphaMask {
@@ -533,15 +531,13 @@ impl DrawCommand {
                 _texture,
                 render_stage3d,
                 binds,
-                instances,
-                vertex_offset,
+                offsets,
                 blend_mode,
             } => DrawCommand::RenderTexture {
                 _texture: _texture.clone(),
                 render_stage3d: *render_stage3d,
                 binds: binds.clone(),
-                instances: instances.clone(),
-                vertex_offset: *vertex_offset,
+                offsets: offsets.clone(),
                 blend_mode: *blend_mode,
             },
             DrawCommand::RenderShape {
@@ -569,13 +565,8 @@ impl DrawCommand {
     pub(super) fn set_indices(&mut self, offsets: DrawOffsets) {
         match self {
             DrawCommand::RenderTexture {
-                instances,
-                vertex_offset,
-                ..
-            } => {
-                *instances = offsets.instances;
-                *vertex_offset = offsets.vertex_offset;
-            }
+                offsets: current, ..
+            } => *current = offsets,
             DrawCommand::RenderAlphaMask { instances, .. }
             | DrawCommand::RenderShape { instances, .. }
             | DrawCommand::DrawRect { instances }
