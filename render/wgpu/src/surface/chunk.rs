@@ -16,7 +16,7 @@ pub struct CommandRenderer<'encoder> {
     mask_state: MaskState,
     needs_stencil: bool,
     opaque_target: bool,
-    dynamic_vertex_buffer: &'encoder wgpu::Buffer,
+    chunk_buffers: &'encoder super::buffers::ChunkBuffers,
     parent_copy: Option<&'encoder wgpu::BindGroup>,
     pipeline: Option<&'encoder wgpu::RenderPipeline>,
     bind_group: Option<&'encoder wgpu::BindGroup>,
@@ -30,7 +30,7 @@ impl<'encoder> CommandRenderer<'encoder> {
     pub fn new(
         pipelines: &'encoder Pipelines,
         descriptors: &'encoder Descriptors,
-        dynamic_vertex_buffer: &'encoder wgpu::Buffer,
+        chunk_buffers: &'encoder super::buffers::ChunkBuffers,
         mask_state: MaskState,
         needs_stencil: bool,
         opaque_target: bool,
@@ -42,7 +42,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             descriptors,
             needs_stencil,
             opaque_target,
-            dynamic_vertex_buffer,
+            chunk_buffers,
             parent_copy,
             pipeline: None,
             bind_group: None,
@@ -282,7 +282,7 @@ impl<'encoder> CommandRenderer<'encoder> {
         self.prep_bitmap(render_pass, bind_group, blend_mode, render_stage3d);
 
         let (vertex_buffer, vertex_offset) = match vertex_offset {
-            Some(vertex_offset) => (self.dynamic_vertex_buffer, vertex_offset),
+            Some(vertex_offset) => (&self.chunk_buffers.vertex_buffer, vertex_offset),
             None => (
                 &self.descriptors.quad.vertex_buffer,
                 self.descriptors.quad.vertices_pos_uv.start,
