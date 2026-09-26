@@ -1546,11 +1546,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 matrix,
                 0.0,
                 ColorTransform::multiply_from(color),
-                DrawVertices::None,
+                DrawVertices::Line,
                 footprint,
-                |offsets| DrawCommand::DrawLine {
-                    instances: offsets.instances,
-                },
+                |offsets| DrawCommand::DrawLine { offsets },
             );
         }
     }
@@ -1568,11 +1566,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 matrix,
                 0.0,
                 ColorTransform::multiply_from(color),
-                DrawVertices::None,
+                DrawVertices::RectLine,
                 footprint,
-                |offsets| DrawCommand::DrawLineRect {
-                    instances: offsets.instances,
-                },
+                |offsets| DrawCommand::DrawLineRect { offsets },
             );
         }
     }

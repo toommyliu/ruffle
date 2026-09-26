@@ -102,10 +102,17 @@ impl ChunkBufferBuilder {
         vertices: DrawVertices,
     ) -> DrawOffsets {
         let instances = (self.transforms.len() - transforms_start) as u32;
+        let indices = match vertices {
+            DrawVertices::Line => Quad::LINE,
+            DrawVertices::RectLine => Quad::RECT_LINE,
+            _ => Quad::INDICES,
+        };
         let (buffers, vertices) = match vertices {
             DrawVertices::None => (DrawBuffers::Quad, 0..0),
             DrawVertices::PosQuad => (DrawBuffers::Quad, quad.vertices_pos.clone()),
-            DrawVertices::PosColorQuad => (DrawBuffers::Quad, quad.vertices_pos_color.clone()),
+            DrawVertices::Line | DrawVertices::RectLine | DrawVertices::PosColorQuad => {
+                (DrawBuffers::Quad, quad.vertices_pos_color.clone())
+            }
             DrawVertices::PosUvQuad => (DrawBuffers::Quad, quad.vertices_pos_uv.clone()),
             DrawVertices::CustomPosUvQuad(quad) => {
                 let offset = (self.quads.len() - quads_start) * size_of::<[PosUvVertex; 4]>();
@@ -119,6 +126,7 @@ impl ChunkBufferBuilder {
         self.transforms.push(transform);
         DrawOffsets {
             buffers,
+            indices,
             instances: instances..instances + 1,
             vertices,
         }
@@ -156,6 +164,8 @@ pub enum DrawVertices {
     #[default]
     None,
     PosQuad,
+    Line,
+    RectLine,
     PosColorQuad,
     PosUvQuad,
     CustomPosUvQuad([PosUvVertex; 4]),
@@ -173,4 +183,5 @@ pub struct DrawOffsets {
     pub instances: std::ops::Range<u32>,
     pub vertices: Range<wgpu::BufferAddress>,
     pub buffers: DrawBuffers,
+    pub indices: Range<u32>,
 }

@@ -2,7 +2,6 @@ use super::buffers::{DrawBuffers, DrawOffsets};
 use super::mask::MaskState;
 use super::target::PoolOrArcTexture;
 use crate::blend::{ComplexBlend, DirectBlend};
-use crate::descriptors::Quad;
 use crate::mesh::{DrawType, as_mesh};
 use crate::pipelines::{MultiplyPipelines, ShapePipeline};
 use crate::{Descriptors, MaskMode, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
@@ -131,10 +130,8 @@ impl<'encoder> CommandRenderer<'encoder> {
                 blend,
             } => self.render_shape(render_pass, shape, instances, *blend),
             DrawCommand::DrawColor { offsets } => self.draw_rect(render_pass, offsets),
-            DrawCommand::DrawLine { instances } => self.draw_lines::<false>(render_pass, instances),
-            DrawCommand::DrawLineRect { instances } => {
-                self.draw_lines::<true>(render_pass, instances)
-            }
+            DrawCommand::DrawLine { offsets } => self.draw_lines(render_pass, offsets),
+            DrawCommand::DrawLineRect { offsets } => self.draw_lines(render_pass, offsets),
             DrawCommand::SetMask(state) => self.mask_state = *state,
             DrawCommand::RenderAlphaMask {
                 maskee,
@@ -297,7 +294,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             offsets.vertices.start,
             &self.descriptors.quad.index_buffer,
             wgpu::IndexFormat::Uint32,
-            Quad::INDICES,
+            offsets.indices.clone(),
             &offsets.instances,
         );
     }
@@ -409,22 +406,13 @@ impl<'encoder> CommandRenderer<'encoder> {
         self.draw_offsets::<PosColorVertex>(render_pass, offsets);
     }
 
-    pub fn draw_lines<const RECT: bool>(
+    pub fn draw_lines(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
-        instances: &Range<u32>,
+        offsets: &'encoder DrawOffsets,
     ) {
         self.prep_lines(render_pass);
-
-        self.draw::<PosColorVertex>(
-            render_pass,
-            &self.descriptors.quad.vertex_buffer,
-            self.descriptors.quad.vertices_pos_color.start,
-            &self.descriptors.quad.index_buffer,
-            wgpu::IndexFormat::Uint32,
-            if RECT { Quad::RECT_LINE } else { Quad::LINE },
-            instances,
-        );
+        self.draw_offsets::<PosColorVertex>(render_pass, offsets);
     }
 
     pub fn mask_state(&self) -> MaskState {
@@ -494,10 +482,10 @@ pub enum DrawCommand {
         offsets: DrawOffsets,
     },
     DrawLine {
-        instances: Range<u32>,
+        offsets: DrawOffsets,
     },
     DrawLineRect {
-        instances: Range<u32>,
+        offsets: DrawOffsets,
     },
     SetMask(MaskState),
     Scissor(PixelRegion),
@@ -532,11 +520,11 @@ impl DrawCommand {
             DrawCommand::DrawColor { offsets } => DrawCommand::DrawColor {
                 offsets: offsets.clone(),
             },
-            DrawCommand::DrawLine { instances } => DrawCommand::DrawLine {
-                instances: instances.clone(),
+            DrawCommand::DrawLine { offsets } => DrawCommand::DrawLine {
+                offsets: offsets.clone(),
             },
-            DrawCommand::DrawLineRect { instances } => DrawCommand::DrawLineRect {
-                instances: instances.clone(),
+            DrawCommand::DrawLineRect { offsets } => DrawCommand::DrawLineRect {
+                offsets: offsets.clone(),
             },
             _ => return None,
         })
@@ -552,10 +540,10 @@ impl DrawCommand {
             }
             | DrawCommand::DrawColor {
                 offsets: current, ..
-            } => *current = offsets,
-            DrawCommand::DrawLine { instances, .. }
-            | DrawCommand::DrawLineRect { instances, .. }
-            | DrawCommand::RenderShape { instances, .. } => *instances = offsets.instances,
+            }
+            | DrawCommand::DrawLine { offsets: current }
+            | DrawCommand::DrawLineRect { offsets: current } => *current = offsets,
+            DrawCommand::RenderShape { instances, .. } => *instances = offsets.instances,
             DrawCommand::Scissor(_) | DrawCommand::SetMask(_) => {}
         }
     }
