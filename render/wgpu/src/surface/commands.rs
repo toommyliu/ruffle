@@ -826,24 +826,6 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         matrix: Matrix,
         tz: f64,
         color_transform: ColorTransform,
-        footprint: Footprint,
-        command_builder: impl FnOnce(DrawOffsets) -> DrawCommand,
-    ) {
-        self.add_to_current_with_vertices(
-            matrix,
-            tz,
-            color_transform,
-            DrawVertices::None,
-            footprint,
-            command_builder,
-        )
-    }
-
-    fn add_to_current_with_vertices(
-        &mut self,
-        matrix: Matrix,
-        tz: f64,
-        color_transform: ColorTransform,
         vertices: DrawVertices,
         footprint: Footprint,
         command_builder: impl FnOnce(DrawOffsets) -> DrawCommand,
@@ -946,7 +928,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             )
             .bind_group
             .clone();
-        self.add_to_current_with_vertices(
+        self.add_to_current(
             matrix,
             transform.tz,
             transform.color_transform,
@@ -971,6 +953,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             transform.matrix,
             transform.tz,
             transform.color_transform,
+            DrawVertices::None,
             footprint,
             |offsets| DrawCommand::RenderShape {
                 shape,
@@ -1236,7 +1219,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             block.items.push(MaskedItem::Copy(footprint));
             block.reads_below = true;
         }
-        self.add_to_current_with_vertices(
+        self.add_to_current(
             matrix,
             0.0,
             ColorTransform::default(),
@@ -1421,6 +1404,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     transform.matrix,
                     transform.tz,
                     transform.color_transform,
+                    DrawVertices::None,
                     footprint,
                     |offsets| DrawCommand::RenderTexture {
                         _texture: DrawTexture::Layer {
@@ -1520,6 +1504,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             matrix,
             transform.tz,
             transform.color_transform,
+            DrawVertices::None,
             footprint,
             |offsets| DrawCommand::RenderTexture {
                 binds,
@@ -1541,6 +1526,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             matrix,
             0.0,
             ColorTransform::multiply_from(color),
+            DrawVertices::None,
             footprint,
             |offsets| DrawCommand::DrawRect {
                 instances: offsets.instances,
@@ -1561,6 +1547,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 matrix,
                 0.0,
                 ColorTransform::multiply_from(color),
+                DrawVertices::None,
                 footprint,
                 |offsets| DrawCommand::DrawLine {
                     instances: offsets.instances,
@@ -1582,6 +1569,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 matrix,
                 0.0,
                 ColorTransform::multiply_from(color),
+                DrawVertices::None,
                 footprint,
                 |offsets| DrawCommand::DrawLineRect {
                     instances: offsets.instances,
@@ -1679,13 +1667,18 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             });
 
         let footprint = self.quad_footprint(&matrix);
-        self.add_to_current(matrix, 0.0, Default::default(), footprint, |offsets| {
-            DrawCommand::RenderAlphaMask {
+        self.add_to_current(
+            matrix,
+            0.0,
+            Default::default(),
+            DrawVertices::None,
+            footprint,
+            |offsets| DrawCommand::RenderAlphaMask {
                 maskee: Box::new(maskee),
                 mask: Box::new(mask),
                 binds,
                 instances: offsets.instances,
-            }
-        });
+            },
+        );
     }
 }
