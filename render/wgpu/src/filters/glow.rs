@@ -258,7 +258,7 @@ impl GlowFilter {
 
         render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         render_pass.set_index_buffer(
-            descriptors.quad.indices.slice(..),
+            descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,
         );
         render_pass.draw_indexed(0..6, 0, 0..1);
@@ -346,7 +346,7 @@ impl GlowFilter {
         });
         render_pass.set_pipeline(self.pipeline(descriptors, first.texture.sample_count()));
         render_pass.set_index_buffer(
-            descriptors.quad.indices.slice(..),
+            descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,
         );
         let vertices_size = std::mem::size_of::<[FilterVertexWithBlur; 4]>() as u64;

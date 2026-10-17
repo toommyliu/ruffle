@@ -1,6 +1,7 @@
 use super::mask::MaskState;
 use super::target::PoolOrArcTexture;
 use crate::blend::{ComplexBlend, DirectBlend};
+use crate::descriptors::Quad;
 use crate::mesh::{DrawType, as_mesh};
 use crate::pipelines::{MultiplyPipelines, ShapePipeline};
 use crate::{Descriptors, MaskMode, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
@@ -282,7 +283,10 @@ impl<'encoder> CommandRenderer<'encoder> {
 
         let (vertex_buffer, vertex_offset) = match vertex_offset {
             Some(vertex_offset) => (self.dynamic_vertex_buffer, vertex_offset),
-            None => (&self.descriptors.quad.vertices_pos_uv, 0),
+            None => (
+                &self.descriptors.quad.vertex_buffer,
+                self.descriptors.quad.vertices_pos_uv.start,
+            ),
         };
 
         let second = self.second_step(blend_mode).map(|second| &second.bitmap);
@@ -294,9 +298,9 @@ impl<'encoder> CommandRenderer<'encoder> {
                 render_pass,
                 vertex_buffer,
                 vertex_offset,
-                &self.descriptors.quad.indices,
+                &self.descriptors.quad.index_buffer,
                 wgpu::IndexFormat::Uint32,
-                0..6,
+                Quad::INDICES,
                 instances,
             );
         }
@@ -394,11 +398,11 @@ impl<'encoder> CommandRenderer<'encoder> {
 
         self.draw::<PosVertex>(
             render_pass,
-            &self.descriptors.quad.vertices_pos,
-            0,
-            &self.descriptors.quad.indices,
+            &self.descriptors.quad.vertex_buffer,
+            self.descriptors.quad.vertices_pos.start,
+            &self.descriptors.quad.index_buffer,
             wgpu::IndexFormat::Uint32,
-            0..6,
+            Quad::INDICES,
             instances,
         );
 
@@ -416,11 +420,11 @@ impl<'encoder> CommandRenderer<'encoder> {
 
         self.draw::<PosColorVertex>(
             render_pass,
-            &self.descriptors.quad.vertices_pos_color,
-            0,
-            &self.descriptors.quad.indices,
+            &self.descriptors.quad.vertex_buffer,
+            self.descriptors.quad.vertices_pos_color.start,
+            &self.descriptors.quad.index_buffer,
             wgpu::IndexFormat::Uint32,
-            0..6,
+            Quad::INDICES,
             instances,
         );
     }
@@ -434,15 +438,11 @@ impl<'encoder> CommandRenderer<'encoder> {
 
         self.draw::<PosColorVertex>(
             render_pass,
-            &self.descriptors.quad.vertices_pos_color,
-            0,
-            if RECT {
-                &self.descriptors.quad.indices_line_rect
-            } else {
-                &self.descriptors.quad.indices_line
-            },
+            &self.descriptors.quad.vertex_buffer,
+            self.descriptors.quad.vertices_pos_color.start,
+            &self.descriptors.quad.index_buffer,
             wgpu::IndexFormat::Uint32,
-            if RECT { 0..5 } else { 0..2 },
+            if RECT { Quad::RECT_LINE } else { Quad::LINE },
             instances,
         );
     }

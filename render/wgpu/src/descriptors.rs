@@ -239,152 +239,124 @@ impl Descriptors {
 }
 
 pub struct Quad {
-    pub vertices_pos: wgpu::Buffer,
-    pub vertices_pos_uv: wgpu::Buffer,
-    pub vertices_pos_color: wgpu::Buffer,
-    pub filter_vertices: wgpu::Buffer,
-    pub indices: wgpu::Buffer,
-    pub indices_line: wgpu::Buffer,
-    pub indices_line_rect: wgpu::Buffer,
+    pub vertex_buffer: wgpu::Buffer,
+    pub vertices_pos: std::ops::Range<u64>,
+    pub vertices_pos_uv: std::ops::Range<u64>,
+    pub vertices_pos_color: std::ops::Range<u64>,
+    pub filter_vertices: std::ops::Range<u64>,
+    pub index_buffer: wgpu::Buffer,
 }
 
 impl Quad {
+    pub const INDICES: std::ops::Range<u32> = 0..6;
+    pub const LINE: std::ops::Range<u32> = 0..2;
+    pub const RECT_LINE: std::ops::Range<u32> = 6..11;
+
     pub fn new(device: &wgpu::Device) -> Self {
-        let vertices_pos = [
-            PosVertex {
-                position: [0.0, 0.0],
-            },
-            PosVertex {
-                position: [1.0, 0.0],
-            },
-            PosVertex {
-                position: [1.0, 1.0],
-            },
-            PosVertex {
-                position: [0.0, 1.0],
-            },
-        ];
-        let vertices_pos_uv = [
-            PosUvVertex {
-                position: [0.0, 0.0],
-                uv: [0.0, 0.0],
-                stroke: Default::default(),
-            },
-            PosUvVertex {
-                position: [1.0, 0.0],
-                uv: [1.0, 0.0],
-                stroke: Default::default(),
-            },
-            PosUvVertex {
-                position: [1.0, 1.0],
-                uv: [1.0, 1.0],
-                stroke: Default::default(),
-            },
-            PosUvVertex {
-                position: [0.0, 1.0],
-                uv: [0.0, 1.0],
-                stroke: Default::default(),
-            },
-        ];
-        let vertices_pos_color = [
-            PosColorVertex {
-                position: [0.0, 0.0],
-                color: [255, 255, 255, 255],
-                stroke: Default::default(),
-            },
-            PosColorVertex {
-                position: [1.0, 0.0],
-                color: [255, 255, 255, 255],
-                stroke: Default::default(),
-            },
-            PosColorVertex {
-                position: [1.0, 1.0],
-                color: [255, 255, 255, 255],
-                stroke: Default::default(),
-            },
-            PosColorVertex {
-                position: [0.0, 1.0],
-                color: [255, 255, 255, 255],
-                stroke: Default::default(),
-            },
-        ];
-        let filter_vertices = [
-            FilterVertex {
-                position: [0.0, 0.0],
-                uv: [0.0, 0.0],
-            },
-            FilterVertex {
-                position: [1.0, 0.0],
-                uv: [1.0, 0.0],
-            },
-            FilterVertex {
-                position: [1.0, 1.0],
-                uv: [1.0, 1.0],
-            },
-            FilterVertex {
-                position: [0.0, 1.0],
-                uv: [0.0, 1.0],
-            },
-        ];
-        let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
-        let indices_line: [u32; 2] = [0, 1];
-        let indices_line_rect: [u32; 5] = [0, 1, 2, 3, 0];
-
-        let vbo_pos = create_buffer_with_data(
+        let mut vertices = crate::buffer_builder::BufferBuilder::new(&device.limits(), 0);
+        let vertices_pos = vertices
+            .add(&[
+                PosVertex {
+                    position: [0.0, 0.0],
+                },
+                PosVertex {
+                    position: [1.0, 0.0],
+                },
+                PosVertex {
+                    position: [1.0, 1.0],
+                },
+                PosVertex {
+                    position: [0.0, 1.0],
+                },
+            ])
+            .expect("Quad vertices fit");
+        let vertices_pos_uv = vertices
+            .add(&[
+                PosUvVertex {
+                    position: [0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    stroke: Default::default(),
+                },
+                PosUvVertex {
+                    position: [1.0, 0.0],
+                    uv: [1.0, 0.0],
+                    stroke: Default::default(),
+                },
+                PosUvVertex {
+                    position: [1.0, 1.0],
+                    uv: [1.0, 1.0],
+                    stroke: Default::default(),
+                },
+                PosUvVertex {
+                    position: [0.0, 1.0],
+                    uv: [0.0, 1.0],
+                    stroke: Default::default(),
+                },
+            ])
+            .expect("Quad vertices fit");
+        let vertices_pos_color = vertices
+            .add(&[
+                PosColorVertex {
+                    position: [0.0, 0.0],
+                    color: [255, 255, 255, 255],
+                    stroke: Default::default(),
+                },
+                PosColorVertex {
+                    position: [1.0, 0.0],
+                    color: [255, 255, 255, 255],
+                    stroke: Default::default(),
+                },
+                PosColorVertex {
+                    position: [1.0, 1.0],
+                    color: [255, 255, 255, 255],
+                    stroke: Default::default(),
+                },
+                PosColorVertex {
+                    position: [0.0, 1.0],
+                    color: [255, 255, 255, 255],
+                    stroke: Default::default(),
+                },
+            ])
+            .expect("Quad vertices fit");
+        let filter_vertices = vertices
+            .add(&[
+                FilterVertex {
+                    position: [0.0, 0.0],
+                    uv: [0.0, 0.0],
+                },
+                FilterVertex {
+                    position: [1.0, 0.0],
+                    uv: [1.0, 0.0],
+                },
+                FilterVertex {
+                    position: [1.0, 1.0],
+                    uv: [1.0, 1.0],
+                },
+                FilterVertex {
+                    position: [0.0, 1.0],
+                    uv: [0.0, 1.0],
+                },
+            ])
+            .expect("Quad vertices fit");
+        let vertex_buffer = create_buffer_with_data(
             device,
-            bytemuck::cast_slice(&vertices_pos),
+            vertices.bytes(),
             wgpu::BufferUsages::VERTEX,
-            create_debug_label!("Quad vbo (pos)"),
+            create_debug_label!("Quad vertices"),
         );
-
-        let vbo_pos_uv = create_buffer_with_data(
+        let index_buffer = create_buffer_with_data(
             device,
-            bytemuck::cast_slice(&vertices_pos_uv),
-            wgpu::BufferUsages::VERTEX,
-            create_debug_label!("Quad vbo (pos & uv)"),
-        );
-
-        let vbo_pos_color = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&vertices_pos_color),
-            wgpu::BufferUsages::VERTEX,
-            create_debug_label!("Quad vbo (pos & color)"),
-        );
-
-        let vbo_filter = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&filter_vertices),
-            wgpu::BufferUsages::VERTEX,
-            create_debug_label!("Quad vbo (filter)"),
-        );
-
-        let ibo = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&indices),
+            bytemuck::cast_slice(&[0u32, 1, 2, 0, 2, 3, 0, 1, 2, 3, 0]),
             wgpu::BufferUsages::INDEX,
-            create_debug_label!("Quad ibo"),
+            create_debug_label!("Quad indices"),
         );
-        let ibo_line = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&indices_line),
-            wgpu::BufferUsages::INDEX,
-            create_debug_label!("Line ibo"),
-        );
-        let ibo_line_rect = create_buffer_with_data(
-            device,
-            bytemuck::cast_slice(&indices_line_rect),
-            wgpu::BufferUsages::INDEX,
-            create_debug_label!("Line rect ibo"),
-        );
-
         Self {
-            vertices_pos: vbo_pos,
-            vertices_pos_uv: vbo_pos_uv,
-            vertices_pos_color: vbo_pos_color,
-            filter_vertices: vbo_filter,
-            indices: ibo,
-            indices_line: ibo_line,
-            indices_line_rect: ibo_line_rect,
+            vertex_buffer,
+            vertices_pos,
+            vertices_pos_uv,
+            vertices_pos_color,
+            filter_vertices,
+            index_buffer,
         }
     }
 }

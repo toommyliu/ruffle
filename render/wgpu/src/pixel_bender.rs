@@ -660,7 +660,7 @@ pub(super) fn run_pixelbender_shader_impl(
 
     render_pass.set_vertex_buffer(0, vertices.slice(..));
     render_pass.set_index_buffer(
-        descriptors.quad.indices.slice(..),
+        descriptors.quad.index_buffer.slice(..),
         wgpu::IndexFormat::Uint32,
     );
 

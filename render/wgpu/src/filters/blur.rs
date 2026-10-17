@@ -597,7 +597,10 @@ impl BlurFilter {
                     } else {
                         (
                             flip.color_view(),
-                            descriptors.quad.filter_vertices.slice(..),
+                            descriptors
+                                .quad
+                                .vertex_buffer
+                                .slice(descriptors.quad.filter_vertices.clone()),
                             flip.width() as f32,
                             flip.height() as f32,
                             FilterSource::for_entire_texture(
@@ -750,9 +753,15 @@ impl BlurFilter {
         });
         render_pass.set_pipeline(self.pipeline_2d(descriptors, sample_count));
         render_pass.set_bind_group(0, &bind_group, &[0]);
-        render_pass.set_vertex_buffer(0, descriptors.quad.filter_vertices.slice(..));
+        render_pass.set_vertex_buffer(
+            0,
+            descriptors
+                .quad
+                .vertex_buffer
+                .slice(descriptors.quad.filter_vertices.clone()),
+        );
         render_pass.set_index_buffer(
-            descriptors.quad.indices.slice(..),
+            descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,
         );
         render_pass.draw_indexed(0..6, 0, 0..1);
@@ -827,9 +836,15 @@ impl BlurFilter {
             ..Default::default()
         });
         render_pass.set_pipeline(self.pipeline_2d(descriptors, first.texture.sample_count()));
-        render_pass.set_vertex_buffer(0, descriptors.quad.filter_vertices.slice(..));
+        render_pass.set_vertex_buffer(
+            0,
+            descriptors
+                .quad
+                .vertex_buffer
+                .slice(descriptors.quad.filter_vertices.clone()),
+        );
         render_pass.set_index_buffer(
-            descriptors.quad.indices.slice(..),
+            descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,
         );
         for (i, (source, _)) in blurs.iter().enumerate() {
@@ -1062,7 +1077,7 @@ impl BlurFilter {
                 ..Default::default()
             });
             render_pass.set_index_buffer(
-                descriptors.quad.indices.slice(..),
+                descriptors.quad.index_buffer.slice(..),
                 wgpu::IndexFormat::Uint32,
             );
             if descriptors.base_vertex {
@@ -1168,7 +1183,7 @@ impl BlurFilter {
 
         render_pass.set_vertex_buffer(0, vertices);
         render_pass.set_index_buffer(
-            descriptors.quad.indices.slice(..),
+            descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,
         );
         render_pass.draw_indexed(0..6, 0, 0..1);
