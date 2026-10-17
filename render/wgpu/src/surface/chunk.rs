@@ -308,15 +308,15 @@ impl<'encoder> CommandRenderer<'encoder> {
     ) {
         let mesh = as_mesh(shape);
         for draw in &mesh.draws {
-            let num_indices = if self.mask_state.mode != MaskMode::DrawMaskStencil
+            let indices = if self.mask_state.mode != MaskMode::DrawMaskStencil
                 && self.mask_state.mode != MaskMode::ClearMaskStencil
             {
-                draw.num_indices
+                &draw.indices
             } else {
                 // Omit strokes when drawing a mask stencil.
-                draw.num_mask_indices
+                &draw.mask_indices
             };
-            if num_indices == 0 {
+            if indices.is_empty() {
                 continue;
             }
 
@@ -332,10 +332,6 @@ impl<'encoder> CommandRenderer<'encoder> {
                 }
             }
 
-            let first_index = (draw.indices.start
-                / wgpu::BufferAddress::from(mesh.index_format.byte_size()))
-                as u32;
-            let indices = first_index..first_index + num_indices;
             let vertex_offset = if self.descriptors.base_vertex {
                 draw.vertices.start
             } else {

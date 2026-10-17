@@ -49,15 +49,17 @@ impl PendingDraw {
         descriptors: &Descriptors,
         vertex_offset: wgpu::BufferAddress,
         index_offset: wgpu::BufferAddress,
+        index_format: wgpu::IndexFormat,
         uniforms: Option<&ArenaAllocation>,
         gradients: &[CommonGradient],
     ) -> Draw {
+        let first =
+            ((index_offset + self.indices.start) / u64::from(index_format.byte_size())) as u32;
         Draw {
             draw_type: self.draw_type.finish(descriptors, uniforms, gradients),
             vertices: self.vertices.start + vertex_offset..self.vertices.end + vertex_offset,
-            indices: self.indices.start + index_offset..self.indices.end + index_offset,
-            num_indices: self.num_indices,
-            num_mask_indices: self.num_mask_indices,
+            indices: first..first + self.num_indices,
+            mask_indices: first..first + self.num_mask_indices,
         }
     }
 }
@@ -66,9 +68,8 @@ impl PendingDraw {
 pub struct Draw {
     pub draw_type: DrawType,
     pub vertices: Range<wgpu::BufferAddress>,
-    pub indices: Range<wgpu::BufferAddress>,
-    pub num_indices: u32,
-    pub num_mask_indices: u32,
+    pub indices: Range<u32>,
+    pub mask_indices: Range<u32>,
 }
 
 impl PendingDraw {

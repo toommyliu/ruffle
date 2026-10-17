@@ -439,6 +439,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     &self.descriptors,
                     vertices.offset(),
                     indices.offset(),
+                    index_format,
                     uniforms.as_ref(),
                     &gradients,
                 )
