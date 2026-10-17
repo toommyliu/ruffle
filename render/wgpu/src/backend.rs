@@ -1051,7 +1051,6 @@ fn filter_into_cache(
             cache.texture.format(),
             cache.view(),
             target.color_view(),
-            target.globals(),
             target.color_texture().sample_count(),
             &mut scope.scope("Copy filtered to CAB"),
         );

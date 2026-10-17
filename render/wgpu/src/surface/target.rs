@@ -521,14 +521,8 @@ impl CommandTarget {
     ) {
         let pipeline = descriptors.copy_pipeline(self.format, self.sample_count, with_stencil);
         render_pass.set_pipeline(&pipeline);
-        render_pass.set_bind_group(0, self.globals.bind_group(), &[]);
         render_pass.set_bind_group(2, image, &[]);
-        render_pass.set_vertex_buffer(0, descriptors.quad.vertices_pos_uv.slice(..));
-        render_pass.set_index_buffer(
-            descriptors.quad.indices.slice(..),
-            wgpu::IndexFormat::Uint32,
-        );
-        render_pass.draw_indexed(0..6, 0, 0..1);
+        render_pass.draw(0..3, 0..1);
     }
 
     fn resolved(&self) -> Option<&ResolveBuffer> {
