@@ -94,15 +94,35 @@ impl ChunkBufferBuilder {
             <= buffers.transforms.size()
     }
 
+    pub(super) fn add_transform(&mut self, start: usize, transform: Transform) -> u32 {
+        let instance_index = (self.transforms.len() - start) as u32;
+        let matrix = transform.matrix;
+        let instance = Transforms {
+            world_matrix: [
+                [matrix.a, matrix.b, 0.0, 0.0],
+                [matrix.c, matrix.d, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [
+                    matrix.tx.to_pixels() as f32,
+                    matrix.ty.to_pixels() as f32,
+                    transform.tz as f32,
+                    1.0,
+                ],
+            ],
+            mult_color: transform.color_transform.mult_rgba_normalized(),
+            add_color: transform.color_transform.add_rgba_normalized(),
+        };
+        self.transforms.push(instance);
+        instance_index
+    }
+
     pub(super) fn add_draw(
         &mut self,
-        transforms_start: usize,
         quads_start: usize,
-        transform: Transform,
+        instance: u32,
         quad: &Quad,
         vertices: DrawVertices,
     ) -> DrawOffsets {
-        let instances = (self.transforms.len() - transforms_start) as u32;
         let indices = match vertices {
             DrawVertices::Line => Quad::LINE,
             DrawVertices::RectLine => Quad::RECT_LINE,
@@ -124,27 +144,10 @@ impl ChunkBufferBuilder {
                 )
             }
         };
-        let matrix = transform.matrix;
-        let instance = Transforms {
-            world_matrix: [
-                [matrix.a, matrix.b, 0.0, 0.0],
-                [matrix.c, matrix.d, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [
-                    matrix.tx.to_pixels() as f32,
-                    matrix.ty.to_pixels() as f32,
-                    transform.tz as f32,
-                    1.0,
-                ],
-            ],
-            mult_color: transform.color_transform.mult_rgba_normalized(),
-            add_color: transform.color_transform.add_rgba_normalized(),
-        };
-        self.transforms.push(instance);
         DrawOffsets {
             buffers,
             indices,
-            instances: instances..instances + 1,
+            instances: instance..instance + 1,
             vertices,
         }
     }

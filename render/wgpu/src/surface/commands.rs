@@ -866,10 +866,13 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         {
             self.flush_current();
         }
+        let instance = self
+            .lists
+            .buffers
+            .add_transform(self.chunk_start.transforms, transform);
         self.lists.buffers.add_draw(
-            self.chunk_start.transforms,
             self.chunk_start.quads,
-            transform,
+            instance,
             &self.descriptors.quad,
             quad,
         )
