@@ -893,19 +893,23 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         pixel_snapping.apply(&mut matrix);
         matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
 
-        let vertices = {
+        let vertices = if region
+            == PixelRegion::for_whole_size(texture.texture.width(), texture.texture.height())
+        {
+            DrawVertices::PosUvQuad
+        } else {
             let (u0, u1, v0, v1) = (
                 region.x_min as f32 / texture.texture.width() as f32,
                 region.x_max as f32 / texture.texture.width() as f32,
                 region.y_min as f32 / texture.texture.height() as f32,
                 region.y_max as f32 / texture.texture.height() as f32,
             );
-            [
+            DrawVertices::CustomPosUvQuad([
                 PosUvVertex::new(0.0, 0.0, u0, v0),
                 PosUvVertex::new(1.0, 0.0, u1, v0),
                 PosUvVertex::new(1.0, 1.0, u1, v1),
                 PosUvVertex::new(0.0, 1.0, u0, v1),
-            ]
+            ])
         };
 
         let footprint = Footprint {
@@ -927,7 +931,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             matrix,
             transform.tz,
             transform.color_transform,
-            DrawVertices::CustomPosUvQuad(vertices),
+            vertices,
             footprint,
             |offsets| DrawCommand::RenderTexture {
                 binds,
