@@ -483,7 +483,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     commands: CommandList,
     descriptors: &'encoder Descriptors,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
-    chunk_buffers: &'encoder ChunkBuffers,
+    chunk_buffers: &'encoder mut ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     meshes: &'encoder Vec<Mesh>,
     quality: StageQuality,
@@ -515,7 +515,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     nearest_layer: LayerRef<'encoder>,
     meshes: &'encoder Vec<Mesh>,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
-    chunk_buffers: &'encoder ChunkBuffers,
+    chunk_buffers: &'encoder mut ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     texture_pool: &'encoder mut TexturePool,
     emulate_lines: bool,
@@ -538,7 +538,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     fn new(
         descriptors: &'encoder Descriptors,
         staging_belt: &'encoder mut wgpu::util::StagingBelt,
-        chunk_buffers: &'encoder ChunkBuffers,
+        chunk_buffers: &'encoder mut ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'encoder Vec<Mesh>,
         quality: StageQuality,
@@ -552,6 +552,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         // Without MSAA, lines have 1px thickness, but their placement is sometimes off.
         let emulate_lines = descriptors.backend == Backend::Dx12;
 
+        let lists = chunk_buffers.take_lists();
+        let batch = chunk_buffers.take_batch();
         Self {
             descriptors,
             quality,
@@ -565,12 +567,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             texture_pool,
             emulate_lines,
 
-            lists: chunk_buffers.take_lists(),
+            lists,
             chunk_start: ListLengths::default(),
             scissor: None,
             needs_stencil: false,
             mask_state: MaskState::empty(),
-            batch: chunk_buffers.take_batch(),
+            batch,
             masked: None,
             atlas_layers: VecDeque::new(),
         }
@@ -892,12 +894,11 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         transform: Transforms,
         quad: Option<[PosUvVertex; 4]>,
     ) -> (u32, Option<wgpu::BufferAddress>) {
-        if !self.lists.buffers.fits(
-            self.chunk_buffers,
-            self.chunk_start.transforms,
-            self.chunk_start.quads,
-            quad.as_ref(),
-        ) {
+        if !self
+            .lists
+            .buffers
+            .transform_fits(self.chunk_buffers, self.chunk_start.transforms)
+        {
             self.flush_current();
         }
         self.lists.buffers.add_draw(

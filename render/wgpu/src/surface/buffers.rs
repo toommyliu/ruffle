@@ -1,8 +1,6 @@
 use crate::descriptors::Descriptors;
 use crate::surface::{ChunkLists, DrawBatch};
 use crate::{PosUvVertex, Transforms};
-use std::cell::RefCell;
-use std::mem;
 
 const MAX_TRANSFORMS_BYTES: u64 = 64 << 10;
 
@@ -12,8 +10,8 @@ pub struct ChunkBuffers {
     pub bind_group: wgpu::BindGroup,
     /// One for each surface being drawn: a blend layer's surface is drawn
     /// while its parent's lists are in use.
-    lists: RefCell<Vec<ChunkLists>>,
-    batches: RefCell<Vec<DrawBatch>>,
+    lists: Vec<ChunkLists>,
+    batches: Vec<DrawBatch>,
 }
 
 pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
@@ -33,10 +31,7 @@ impl ChunkBuffers {
         });
         let vertex_buffer = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: (mem::size_of::<PosUvVertex>() as u64
-                * 4
-                * transforms_per_draw(&descriptors.limits))
-            .min(descriptors.limits.max_buffer_size),
+            size: 1024,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -54,31 +49,31 @@ impl ChunkBuffers {
             transforms,
             bind_group,
             vertex_buffer,
-            lists: RefCell::default(),
-            batches: RefCell::default(),
+            lists: Vec::new(),
+            batches: Vec::new(),
         }
     }
 
-    pub fn take_lists(&self) -> ChunkLists {
-        self.lists.borrow_mut().pop().unwrap_or_default()
+    pub fn take_lists(&mut self) -> ChunkLists {
+        self.lists.pop().unwrap_or_default()
     }
 
-    pub fn return_lists(&self, mut lists: ChunkLists) {
+    pub fn return_lists(&mut self, mut lists: ChunkLists) {
         lists.clear();
-        self.lists.borrow_mut().push(lists);
+        self.lists.push(lists);
     }
 
-    pub fn take_batch(&self) -> DrawBatch {
-        self.batches.borrow_mut().pop().unwrap_or_default()
+    pub fn take_batch(&mut self) -> DrawBatch {
+        self.batches.pop().unwrap_or_default()
     }
 
-    pub fn return_batch(&self, batch: DrawBatch) {
-        self.batches.borrow_mut().push(batch);
+    pub fn return_batch(&mut self, batch: DrawBatch) {
+        self.batches.push(batch);
     }
 
-    pub fn drop_lists(&self) {
-        self.lists.take();
-        self.batches.take();
+    pub fn drop_lists(&mut self) {
+        self.lists = Vec::new();
+        self.batches = Vec::new();
     }
 }
 
@@ -92,28 +87,11 @@ impl ChunkBufferBuilder {
         self.transforms.clear();
         self.quads.clear();
     }
-    pub(super) fn fits(
-        &self,
-        buffers: &ChunkBuffers,
-        transforms_start: usize,
-        quads_start: usize,
-        quad: Option<&[PosUvVertex; 4]>,
-    ) -> bool {
-        let fits = |count: usize, size: usize, buffer: &wgpu::Buffer| {
-            ((count + 1) * size) as wgpu::BufferAddress <= buffer.size()
-        };
-        let quad_size = size_of::<[PosUvVertex; 4]>();
-        fits(
-            self.transforms.len() - transforms_start,
-            size_of::<Transforms>(),
-            &buffers.transforms,
-        ) && (quad.is_none()
-            || fits(
-                self.quads.len() - quads_start,
-                quad_size,
-                &buffers.vertex_buffer,
-            ))
+    pub(super) fn transform_fits(&self, buffers: &ChunkBuffers, start: usize) -> bool {
+        ((self.transforms.len() - start + 1) * size_of::<Transforms>()) as u64
+            <= buffers.transforms.size()
     }
+
     pub(super) fn add_draw(
         &mut self,
         transforms_start: usize,
@@ -132,7 +110,8 @@ impl ChunkBufferBuilder {
     }
     pub(super) fn copy_to(
         &self,
-        buffers: &ChunkBuffers,
+        buffers: &mut ChunkBuffers,
+        device: &wgpu::Device,
         transforms: std::ops::Range<usize>,
         quads: std::ops::Range<usize>,
         staging_belt: &mut wgpu::util::StagingBelt,
@@ -144,11 +123,15 @@ impl ChunkBufferBuilder {
             &buffers.transforms,
             bytemuck::cast_slice(&self.transforms[transforms]),
         );
-        super::write_buffer(
-            staging_belt,
-            encoder,
-            &buffers.vertex_buffer,
-            bytemuck::cast_slice(&self.quads[quads]),
-        );
+        let vertices = bytemuck::cast_slice(&self.quads[quads]);
+        if vertices.len() as u64 > buffers.vertex_buffer.size() {
+            buffers.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: create_debug_label!("Chunk vertices").as_deref(),
+                size: vertices.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        super::write_buffer(staging_belt, encoder, &buffers.vertex_buffer, vertices);
     }
 }
