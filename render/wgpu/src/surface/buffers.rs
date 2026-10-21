@@ -1,6 +1,7 @@
 use crate::descriptors::{Descriptors, Quad};
 use crate::surface::{ChunkLists, DrawBatch};
 use crate::{PosUvVertex, Transforms};
+use ruffle_render::transform::Transform;
 use std::ops::Range;
 
 const MAX_TRANSFORMS_BYTES: u64 = 64 << 10;
@@ -97,7 +98,7 @@ impl ChunkBufferBuilder {
         &mut self,
         transforms_start: usize,
         quads_start: usize,
-        transform: Transforms,
+        transform: Transform,
         quad: &Quad,
         vertices: DrawVertices,
     ) -> DrawOffsets {
@@ -123,7 +124,23 @@ impl ChunkBufferBuilder {
                 )
             }
         };
-        self.transforms.push(transform);
+        let matrix = transform.matrix;
+        let instance = Transforms {
+            world_matrix: [
+                [matrix.a, matrix.b, 0.0, 0.0],
+                [matrix.c, matrix.d, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [
+                    matrix.tx.to_pixels() as f32,
+                    matrix.ty.to_pixels() as f32,
+                    transform.tz as f32,
+                    1.0,
+                ],
+            ],
+            mult_color: transform.color_transform.mult_rgba_normalized(),
+            add_color: transform.color_transform.add_rgba_normalized(),
+        };
+        self.transforms.push(instance);
         DrawOffsets {
             buffers,
             indices,

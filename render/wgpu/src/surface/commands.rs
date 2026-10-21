@@ -8,7 +8,7 @@ use crate::mesh::{Mesh, as_mesh};
 use crate::surface::Surface;
 use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
 use crate::surface::target::CommandTarget;
-use crate::{Descriptors, PosUvVertex, Transforms, as_texture};
+use crate::{Descriptors, PosUvVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
 use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
@@ -68,7 +68,7 @@ struct Footprint {
 }
 
 struct PendingDraw {
-    transform: Transforms,
+    transform: Transform,
     vertices: DrawVertices,
     command: DrawCommand,
     scissor: Option<PixelRegion>,
@@ -442,7 +442,7 @@ impl DrawBatch {
             let entry = &mut self.levels[usize::from(level)];
             entry.copies.extend(reads_below.then_some(part));
             entry.items.push(BatchItem::Draw(PendingDraw {
-                transform: draw.transform,
+                transform: draw.transform.clone(),
                 vertices: draw.vertices,
                 command: draw
                     .command
@@ -830,20 +830,11 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         footprint: Footprint,
         command_builder: impl FnOnce(DrawOffsets) -> DrawCommand,
     ) {
-        let transform = Transforms {
-            world_matrix: [
-                [matrix.a, matrix.b, 0.0, 0.0],
-                [matrix.c, matrix.d, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [
-                    matrix.tx.to_pixels() as f32,
-                    matrix.ty.to_pixels() as f32,
-                    tz as f32,
-                    1.0,
-                ],
-            ],
-            mult_color: color_transform.mult_rgba_normalized(),
-            add_color: color_transform.add_rgba_normalized(),
+        let transform = Transform {
+            matrix,
+            tz,
+            color_transform,
+            perspective_projection: None,
         };
         let draw = PendingDraw {
             transform,
@@ -867,7 +858,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         }
     }
 
-    fn push_draw(&mut self, transform: Transforms, quad: DrawVertices) -> DrawOffsets {
+    fn push_draw(&mut self, transform: Transform, quad: DrawVertices) -> DrawOffsets {
         if !self
             .lists
             .buffers
