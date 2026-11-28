@@ -1139,7 +1139,7 @@ struct PipelineStageInfo {
     sized_bindings: Vec<(naga::ResourceBinding, u32)>,
 
     /// Info on all bound vertex buffers.
-    vertex_buffer_mappings: Vec<naga::back::msl::VertexBufferMapping>,
+    vertex_buffer_mappings: Arc<[naga::back::msl::VertexBufferMapping]>,
 
     /// The workgroup size for compute, task or mesh stages
     raw_wg_size: MTLSize,
@@ -1173,7 +1173,9 @@ impl PipelineStageInfo {
         self.immediates = None;
         self.sizes_slot = None;
         self.sized_bindings.clear();
-        self.vertex_buffer_mappings.clear();
+        if !self.vertex_buffer_mappings.is_empty() {
+            self.vertex_buffer_mappings = Default::default();
+        }
         self.library = None;
         self.work_group_memory_sizes.clear();
         self.raw_wg_size = MTLSize {
@@ -1188,9 +1190,7 @@ impl PipelineStageInfo {
         self.sizes_slot = other.sizes_slot;
         self.sized_bindings.clear();
         self.sized_bindings.extend_from_slice(&other.sized_bindings);
-        self.vertex_buffer_mappings.clear();
-        self.vertex_buffer_mappings
-            .extend_from_slice(&other.vertex_buffer_mappings);
+        self.vertex_buffer_mappings = Arc::clone(&other.vertex_buffer_mappings);
         self.library = Some(other.library.as_ref().unwrap().clone());
         self.raw_wg_size = other.raw_wg_size;
         self.work_group_memory_sizes.clear();
