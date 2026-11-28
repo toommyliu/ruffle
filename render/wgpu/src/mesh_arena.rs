@@ -177,12 +177,24 @@ impl BufferArena {
         let mut state = self.state.lock().expect("Arena lock shouldn't be poisoned");
         state.frame += 1;
         let frame = state.frame;
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.pending_frees)
+        state.release(|freed| frame - freed >= FREE_DELAY_FRAMES);
+    }
+
+    /// Once every draw recorded so far is submitted, a queue write lands after them all.
+    pub fn release_after_submit(&self) {
+        let mut state = self.state.lock().expect("Arena lock shouldn't be poisoned");
+        state.release(|_| true);
+    }
+}
+
+impl ArenaState {
+    fn release(&mut self, ready: impl Fn(u64) -> bool) {
+        let (released, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_frees)
             .into_iter()
-            .partition(|(freed, _, _)| frame - freed >= FREE_DELAY_FRAMES);
-        state.pending_frees = waiting;
-        for (_, index, range) in ready {
-            let Some(chunk) = state.chunks[index].as_mut() else {
+            .partition(|(freed, _, _)| ready(*freed));
+        self.pending_frees = waiting;
+        for (_, index, range) in released {
+            let Some(chunk) = self.chunks[index].as_mut() else {
                 continue;
             };
             chunk.allocations -= 1;
@@ -192,7 +204,7 @@ impl BufferArena {
                     -(chunk.buffer.size() as i64),
                 );
                 chunk.buffer.destroy();
-                state.chunks[index] = None;
+                self.chunks[index] = None;
                 continue;
             }
             chunk.release(range);

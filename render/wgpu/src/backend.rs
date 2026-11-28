@@ -127,6 +127,12 @@ impl MeshBuffers {
         self.indices.end_frame();
         self.uniforms.end_frame();
     }
+
+    fn release_after_submit(&self) {
+        self.vertices.release_after_submit();
+        self.indices.release_after_submit();
+        self.uniforms.release_after_submit();
+    }
 }
 
 impl WgpuRenderBackend<SwapChainTarget> {
@@ -1443,6 +1449,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
     fn release_pooled_resources(&mut self) {
         self.active_frame.submit_direct(&self.descriptors);
+        self.mesh_buffers.release_after_submit();
         self.texture_pool.destroy_idle_textures();
         self.offscreen_texture_pool.destroy_idle_textures();
         self.offscreen_buffer_pool.destroy_available();
