@@ -56,16 +56,16 @@ impl<'gc> Graphic<'gc> {
     /// Construct a `Graphic` from it's associated `Shape` tag.
     pub fn from_swf_tag(
         context: &mut UpdateContext<'gc>,
-        swf_shape: &swf::Shape,
+        header: &swf::ShapeHeader,
         tag: SwfSlice,
         tag_version: u8,
     ) -> Self {
         let shared = GraphicShared {
-            id: swf_shape.id,
-            shape_bounds: swf_shape.shape_bounds,
-            edge_bounds: swf_shape.edge_bounds,
+            id: header.id,
+            shape_bounds: header.shape_bounds,
+            edge_bounds: header.edge_bounds,
             fallback_handle: OnceCell::new(),
-            has_records: !swf_shape.shape.is_empty(),
+            has_records: header.has_records,
             shape: Default::default(),
             tag,
             tag_version,

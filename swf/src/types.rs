@@ -650,6 +650,14 @@ pub struct Shape {
     pub shape: Vec<ShapeRecord>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShapeHeader {
+    pub id: CharacterId,
+    pub shape_bounds: Rectangle<Twips>,
+    pub edge_bounds: Rectangle<Twips>,
+    pub has_records: bool,
+}
+
 bitflags! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct ShapeFlag: u8 {

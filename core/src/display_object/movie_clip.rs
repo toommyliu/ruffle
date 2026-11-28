@@ -3683,9 +3683,9 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         version: u8,
     ) -> Result<(), Error> {
         let tag = self.swf.resize_to_reader(reader);
-        let swf_shape = reader.read_define_shape(version)?;
-        let id = swf_shape.id;
-        let graphic = Graphic::from_swf_tag(context, &swf_shape, tag, version);
+        let header = reader.read_define_shape_header(version)?;
+        let id = header.id;
+        let graphic = Graphic::from_swf_tag(context, &header, tag, version);
         self.library_mut(context)
             .register_character(id, Character::Graphic(graphic));
         Ok(())

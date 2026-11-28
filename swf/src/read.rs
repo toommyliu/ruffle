@@ -1504,17 +1504,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn read_define_shape(&mut self, version: u8) -> Result<Shape> {
-        let id = self.read_u16()?;
-        let shape_bounds = self.read_rectangle()?;
-        let (edge_bounds, flags) = if version >= 4 {
-            (
-                self.read_rectangle()?,
-                ShapeFlag::from_bits_truncate(self.read_u8()?),
-            )
-        } else {
-            (shape_bounds, ShapeFlag::HAS_NON_SCALING_STROKES)
-        };
-
+        let (id, shape_bounds, edge_bounds, flags) = self.read_define_shape_bounds(version)?;
         let (styles, num_fill_bits, num_line_bits) = self.read_shape_styles(version)?;
         let mut records = Vec::new();
         let mut shape_context = ShapeContext {
@@ -1537,6 +1527,42 @@ impl<'a> Reader<'a> {
             styles,
             shape: records,
         })
+    }
+
+    /// Reads a DefineShape tag up to its first shape record.
+    pub fn read_define_shape_header(&mut self, version: u8) -> Result<ShapeHeader> {
+        let (id, shape_bounds, edge_bounds, _) = self.read_define_shape_bounds(version)?;
+        let (_, num_fill_bits, num_line_bits) = self.read_shape_styles(version)?;
+        let mut shape_context = ShapeContext {
+            swf_version: self.version,
+            shape_version: version,
+            num_fill_bits,
+            num_line_bits,
+        };
+        let has_records = Self::read_shape_record(&mut self.bits(), &mut shape_context)?.is_some();
+        Ok(ShapeHeader {
+            id,
+            shape_bounds,
+            edge_bounds,
+            has_records,
+        })
+    }
+
+    fn read_define_shape_bounds(
+        &mut self,
+        version: u8,
+    ) -> Result<(CharacterId, Rectangle<Twips>, Rectangle<Twips>, ShapeFlag)> {
+        let id = self.read_u16()?;
+        let shape_bounds = self.read_rectangle()?;
+        let (edge_bounds, flags) = if version >= 4 {
+            (
+                self.read_rectangle()?,
+                ShapeFlag::from_bits_truncate(self.read_u8()?),
+            )
+        } else {
+            (shape_bounds, ShapeFlag::HAS_NON_SCALING_STROKES)
+        };
+        Ok((id, shape_bounds, edge_bounds, flags))
     }
 
     pub fn read_define_sound(&mut self) -> Result<Sound<'a>> {
@@ -3097,6 +3123,26 @@ pub mod tests {
             assert_eq!(
                 parsed_tag, expected_tag,
                 "Incorrectly parsed tag.\nRead:\n{parsed_tag:#?}\n\nExpected:\n{expected_tag:#?}",
+            );
+        }
+    }
+
+    #[test]
+    fn read_define_shape_header() {
+        for (swf_version, expected_tag, tag_bytes) in test_data::tag_tests() {
+            let Tag::DefineShape(shape) = expected_tag else {
+                continue;
+            };
+            let mut reader = Reader::new(&tag_bytes[..], swf_version);
+            reader.read_tag_code_and_length().unwrap();
+            assert_eq!(
+                reader.read_define_shape_header(shape.version).unwrap(),
+                ShapeHeader {
+                    id: shape.id,
+                    shape_bounds: shape.shape_bounds,
+                    edge_bounds: shape.edge_bounds,
+                    has_records: !shape.shape.is_empty(),
+                }
             );
         }
     }
