@@ -900,6 +900,10 @@ struct DrawBatch {
     lines: Vec<(u16, u32)>,
     /// The highest level of each tile line and every line after it.
     lines_after: Vec<u16>,
+    /// Until a draw reads below, every draw goes in level 0 in order, and only its regions are
+    /// kept, to raise the tiles if one does.
+    tracking: bool,
+    in_order: Vec<PixelRegion>,
 }
 
 #[derive(Default)]
@@ -941,10 +945,17 @@ impl DrawBatch {
         copy: Option<PixelRegion>,
         item: BatchItem,
     ) {
-        if self.tiles.is_empty() {
-            self.columns = width.div_ceil(BATCH_TILE_SIZE).max(1);
-            let rows = height.div_ceil(BATCH_TILE_SIZE).max(1);
-            self.tiles = vec![0; (self.columns * rows) as usize];
+        if !self.tracking {
+            if !reads_below {
+                self.in_order
+                    .extend(regions.iter().filter(|region| !region.is_empty()));
+                if self.levels.is_empty() {
+                    self.levels.push(BatchLevel::default());
+                }
+                self.levels[0].items.push(item);
+                return;
+            }
+            self.start_tracking(width, height);
         }
         let columns = self.columns as usize;
         let rows = |region: &PixelRegion| {
@@ -989,6 +1000,26 @@ impl DrawBatch {
             .copies
             .extend(copy.filter(|region| !region.is_empty()));
         entry.items.push(item);
+    }
+
+    fn start_tracking(&mut self, width: u32, height: u32) {
+        if self.tiles.is_empty() {
+            self.columns = width.div_ceil(BATCH_TILE_SIZE).max(1);
+            let rows = height.div_ceil(BATCH_TILE_SIZE).max(1);
+            self.tiles = vec![0; (self.columns * rows) as usize];
+        }
+        let columns = self.columns as usize;
+        for region in self.in_order.drain(..) {
+            let (x0, x1) = (
+                region.x_min / BATCH_TILE_SIZE,
+                (region.x_max - 1) / BATCH_TILE_SIZE,
+            );
+            for row in region.y_min / BATCH_TILE_SIZE..=(region.y_max - 1) / BATCH_TILE_SIZE {
+                let row = row as usize * columns;
+                self.tiles[row + x0 as usize..=row + x1 as usize].fill(1);
+            }
+        }
+        self.tracking = true;
     }
 
     /// A draw only has to follow the earlier draws in the tiles it shares with them. Where those
@@ -1140,7 +1171,10 @@ impl DrawBatch {
     }
 
     fn take_levels(&mut self) -> Vec<BatchLevel> {
-        self.tiles.fill(0);
+        if mem::take(&mut self.tracking) {
+            self.tiles.fill(0);
+        }
+        self.in_order.clear();
         mem::take(&mut self.levels)
     }
 }
