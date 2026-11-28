@@ -45,7 +45,14 @@ impl CommandBufferTextureMemoryActions {
     }
 
     pub(crate) fn discard(&mut self, discard: TextureSurfaceDiscard) {
-        self.discards.push(discard);
+        let listed = self.discards.iter().any(|listed| {
+            Arc::ptr_eq(&listed.texture, &discard.texture)
+                && listed.mip_level == discard.mip_level
+                && listed.layer == discard.layer
+        });
+        if !listed {
+            self.discards.push(discard);
+        }
     }
 
     pub(crate) fn has_discards_of(&self, texture: &Texture) -> bool {
