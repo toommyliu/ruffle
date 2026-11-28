@@ -92,7 +92,9 @@ impl BufferUsageScope {
         self.metadata.tracker_assert_in_bounds(index);
     }
     pub fn clear(&mut self) {
-        self.state.clear();
+        for index in self.metadata.owned_indices() {
+            self.state[index] = BufferUses::empty();
+        }
         self.metadata.clear();
     }
 

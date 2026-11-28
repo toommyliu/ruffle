@@ -35,7 +35,9 @@ impl<T: Clone> ResourceMetadata<T> {
     }
 
     pub(super) fn clear(&mut self) {
-        self.resources.clear();
+        for index in iterate_bitvec_indices(&self.owned) {
+            self.resources[index] = None;
+        }
         self.owned.fill(false);
     }
 
