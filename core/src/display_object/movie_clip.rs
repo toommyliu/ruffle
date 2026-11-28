@@ -53,6 +53,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::cmp::max;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use swf::extensions::ReadSwfExt;
 use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
@@ -1809,57 +1810,83 @@ impl<'gc> MovieClip<'gc> {
 
         let mut removed_frame_scripts: Vec<DisplayObject<'gc>> = vec![];
 
-        let mut reader = data.read_from(frame_pos);
-        while self.current_frame() < clamped_frame && !reader.get_ref().is_empty() {
-            self.0.increment_current_frame();
-            frame_pos = reader.get_ref().as_ptr() as u64 - tag_stream_start;
+        let mut rewind = if is_rewind {
+            self.0.shared.get().rewind_to(clamped_frame)
+        } else {
+            None
+        };
+        if let Some(rewind) = &rewind {
+            self.0.current_frame.set(clamped_frame);
+            frame_pos = rewind.frame_pos;
+        } else {
+            let mut reader = data.read_from(frame_pos);
+            while self.current_frame() < clamped_frame && !reader.get_ref().is_empty() {
+                self.0.increment_current_frame();
+                frame_pos = reader.get_ref().as_ptr() as u64 - tag_stream_start;
 
-            let tag_callback = |reader: &mut _, tag_code| {
-                enum Action {
-                    Place(u8),
-                    Remove(u8),
-                }
+                let tag_callback = |reader: &mut _, tag_code| {
+                    enum Action {
+                        Place(u8),
+                        Remove(u8),
+                    }
 
-                let action = match tag_code {
-                    TagCode::PlaceObject => Action::Place(1),
-                    TagCode::PlaceObject2 => Action::Place(2),
-                    TagCode::PlaceObject3 => Action::Place(3),
-                    TagCode::PlaceObject4 => Action::Place(4),
-                    TagCode::RemoveObject => Action::Remove(1),
-                    TagCode::RemoveObject2 => Action::Remove(2),
-                    TagCode::ShowFrame => return Ok(ControlFlow::Exit),
-                    _ => return Ok(ControlFlow::Continue),
-                };
+                    let action = match tag_code {
+                        TagCode::PlaceObject => Action::Place(1),
+                        TagCode::PlaceObject2 => Action::Place(2),
+                        TagCode::PlaceObject3 => Action::Place(3),
+                        TagCode::PlaceObject4 => Action::Place(4),
+                        TagCode::RemoveObject => Action::Remove(1),
+                        TagCode::RemoveObject2 => Action::Remove(2),
+                        TagCode::ShowFrame => return Ok(ControlFlow::Exit),
+                        _ => return Ok(ControlFlow::Continue),
+                    };
 
-                match action {
-                    Action::Place(version) => {
-                        index += 1;
-                        self.0.goto_place_object(
+                    match action {
+                        Action::Place(version) => {
+                            index += 1;
+                            self.0.goto_place_object(
+                                reader,
+                                version,
+                                &mut goto_commands,
+                                is_rewind,
+                                index,
+                            )
+                        }
+                        Action::Remove(version) => self.goto_remove_object(
                             reader,
                             version,
+                            context,
                             &mut goto_commands,
                             is_rewind,
-                            index,
-                        )
-                    }
-                    Action::Remove(version) => self.goto_remove_object(
-                        reader,
-                        version,
-                        context,
-                        &mut goto_commands,
-                        is_rewind,
-                        from_frame,
-                        &mut removed_frame_scripts,
-                    ),
-                }?;
+                            from_frame,
+                            &mut removed_frame_scripts,
+                        ),
+                    }?;
 
-                Ok(ControlFlow::Continue)
-            };
-            let _ = tag_utils::decode_tags(&mut reader, tag_callback);
-            if let Err(e) = self.run_abc_and_symbol_tags(context, self.current_frame() - 1) {
-                tracing::error!("Error running abc/symbols in goto: {e:?}");
+                    Ok(ControlFlow::Continue)
+                };
+                let _ = tag_utils::decode_tags(&mut reader, tag_callback);
+                if let Err(e) = self.run_abc_and_symbol_tags(context, self.current_frame() - 1) {
+                    tracing::error!("Error running abc/symbols in goto: {e:?}");
+                }
+            }
+
+            // Queued actions have to be generated in the order the playhead would have
+            // reached them in.
+            goto_commands.sort_by_key(|params| params.index);
+
+            if is_rewind && self.current_frame() == clamped_frame {
+                rewind = Some(self.0.shared.get().keep_rewind(
+                    clamped_frame,
+                    std::mem::take(&mut goto_commands),
+                    frame_pos,
+                ));
             }
         }
+        let goto_commands: &[GotoPlaceObject<'_>] = match &rewind {
+            Some(rewind) => &rewind.commands,
+            None => &goto_commands,
+        };
         let hit_target_frame = self.0.current_frame() == frame;
 
         if is_rewind {
@@ -1951,15 +1978,7 @@ impl<'gc> MovieClip<'gc> {
             }
         };
 
-        // We have to be sure that queued actions are generated in the same order
-        // as if the playhead had reached this frame normally.
-
-        // First, sort the goto commands in the order of execution.
-        // (Maybe it'd be better to keeps this list sorted as we create it?
-        // Currently `swap_remove` calls futz with the order; but we could use `remove`).
-        goto_commands.sort_by_key(|params| params.index);
-
-        // Then, run frames for children that were created before this frame.
+        // First, run frames for children that were created before this frame.
         goto_commands
             .iter()
             .filter(|params| params.frame < frame)
@@ -4870,7 +4889,22 @@ struct MovieClipShared<'gc> {
 
     // If this movie was loaded from ImportAssets(2), this will be the root MovieClip of the parent movie.
     importer_movie: Option<MovieClip<'gc>>,
+
+    /// What rewinding to each of the last few target frames ends with, most recent first.
+    #[collect(require_static)]
+    rewinds: RefCell<Vec<(FrameNumber, Rc<Rewind>)>>,
 }
+
+/// The state a rewind to one frame reaches by replaying the timeline from its first frame,
+/// which is the same for every instance of the clip.
+struct Rewind {
+    /// The merged placements in tag order. They borrow from the clip's `swf`.
+    commands: Vec<GotoPlaceObject<'static>>,
+    /// Where the target frame's tags start.
+    frame_pos: u64,
+}
+
+const REWINDS_KEPT: usize = 8;
 
 #[derive(Default)]
 struct MovieClipSharedMut {
@@ -4922,11 +4956,43 @@ impl<'gc> MovieClipShared<'gc> {
             avm2_class: Lock::new(None),
             loader_info,
             importer_movie,
+            rewinds: Default::default(),
         }
     }
 
     fn movie(&self) -> Arc<SwfMovie> {
         self.swf.movie.clone()
+    }
+
+    fn rewind_to(&self, frame: FrameNumber) -> Option<Rc<Rewind>> {
+        let mut rewinds = self.rewinds.borrow_mut();
+        let index = rewinds.iter().position(|(to, _)| *to == frame)?;
+        rewinds[..=index].rotate_right(1);
+        Some(rewinds[0].1.clone())
+    }
+
+    /// Keeps the placements a rewind to `frame` ended with. `commands` must have been read
+    /// from this clip's `swf`.
+    fn keep_rewind(
+        &self,
+        frame: FrameNumber,
+        commands: Vec<GotoPlaceObject<'_>>,
+        frame_pos: u64,
+    ) -> Rc<Rewind> {
+        // SAFETY: The commands borrow from the movie that `self.swf` holds, and the movie's
+        // data never moves or changes. `self` owns the commands from here on, so they can't
+        // outlive that movie, and a goto using them holds its own `SwfSlice` of it.
+        let commands = unsafe {
+            std::mem::transmute::<Vec<GotoPlaceObject<'_>>, Vec<GotoPlaceObject<'static>>>(commands)
+        };
+        let rewind = Rc::new(Rewind {
+            commands,
+            frame_pos,
+        });
+        let mut rewinds = self.rewinds.borrow_mut();
+        rewinds.truncate(REWINDS_KEPT - 1);
+        rewinds.insert(0, (frame, rewind.clone()));
+        rewind
     }
 
     fn library<'a>(&self, context: &'a UpdateContext<'gc>) -> Option<&'a MovieLibrary<'gc>> {
