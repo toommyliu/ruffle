@@ -634,7 +634,6 @@ impl<'gc> Library<'gc> {
         is_bold: bool,
         is_italic: bool,
         ui: &dyn UiBackend,
-        renderer: &mut dyn RenderBackend,
         gc_context: &Mutation<'gc>,
     ) -> Vec<Font<'gc>> {
         // Can't use entry api here as we want to use self for `load_device_font`.
@@ -647,8 +646,7 @@ impl<'gc> Library<'gc> {
         // First try to find any exactly matching fonts.
         for name in self.default_font_names.entry(name).or_default().clone() {
             let query = FontQuery::new(FontType::Device, name, is_bold, is_italic);
-            if let Some(font) = self.get_or_load_exact_device_font(&query, ui, renderer, gc_context)
-            {
+            if let Some(font) = self.get_or_load_exact_device_font(&query, ui, gc_context) {
                 result.push(font);
                 break; // TODO: Return multiple fonts when it's needed.
             }
@@ -675,7 +673,6 @@ impl<'gc> Library<'gc> {
         &mut self,
         query: &FontQuery,
         ui: &dyn UiBackend,
-        renderer: &mut dyn RenderBackend,
         gc_context: &Mutation<'gc>,
     ) -> Option<Font<'gc>> {
         // If we have the exact matching font already, use that
@@ -689,7 +686,7 @@ impl<'gc> Library<'gc> {
         if new_request {
             // First time asking for this font, see if our backend can provide anything relevant
             ui.load_device_font(query, &mut |definition| {
-                self.register_device_font(gc_context, renderer, definition)
+                self.register_device_font(gc_context, definition)
             });
 
             // Check again. A backend may or may not have provided some new fonts,
@@ -714,13 +711,12 @@ impl<'gc> Library<'gc> {
         is_bold: bool,
         is_italic: bool,
         ui: &dyn UiBackend,
-        renderer: &mut dyn RenderBackend,
         gc_context: &Mutation<'gc>,
     ) -> Option<Font<'gc>> {
         let query = FontQuery::new(FontType::Device, name.to_owned(), is_bold, is_italic);
 
         // Try to find an exactly matching font.
-        if let Some(font) = self.get_or_load_exact_device_font(&query, ui, renderer, gc_context) {
+        if let Some(font) = self.get_or_load_exact_device_font(&query, ui, gc_context) {
             return Some(font);
         }
 
@@ -732,12 +728,11 @@ impl<'gc> Library<'gc> {
         &mut self,
         query: &FontQuery,
         ui: &dyn UiBackend,
-        renderer: &mut dyn RenderBackend,
         gc_context: &Mutation<'gc>,
     ) -> Vec<Font<'gc>> {
         // First, ask the backend to sort the fonts for us.
         let fonts = ui.sort_device_fonts(query, &mut |definition| {
-            self.register_device_font(gc_context, renderer, definition)
+            self.register_device_font(gc_context, definition)
         });
 
         let fonts: Vec<Font<'gc>> = fonts
@@ -756,7 +751,6 @@ impl<'gc> Library<'gc> {
             query.is_bold,
             query.is_italic,
             ui,
-            renderer,
             gc_context,
         );
         font.map(|font| vec![font]).unwrap_or_default()
@@ -768,7 +762,6 @@ impl<'gc> Library<'gc> {
         is_bold: bool,
         is_italic: bool,
         ui: &dyn UiBackend,
-        renderer: &mut dyn RenderBackend,
         gc_context: &Mutation<'gc>,
     ) -> Vec<Font<'gc>> {
         // TODO We should be able to return a &Vec here, but (1) the borrow
@@ -780,7 +773,7 @@ impl<'gc> Library<'gc> {
             return fonts.clone();
         }
 
-        let fonts = self.sort_device_fonts(&query, ui, renderer, gc_context);
+        let fonts = self.sort_device_fonts(&query, ui, gc_context);
         self.font_sort_cache.insert(query, fonts.clone());
         fonts
     }
@@ -793,19 +786,11 @@ impl<'gc> Library<'gc> {
     pub fn register_device_font(
         &mut self,
         gc_context: &Mutation<'gc>,
-        renderer: &mut dyn RenderBackend,
         definition: FontDefinition<'_>,
     ) {
         match definition {
             FontDefinition::SwfTag(tag, encoding) => {
-                let font = Font::from_swf_tag(
-                    gc_context,
-                    renderer,
-                    tag,
-                    vec![],
-                    encoding,
-                    FontType::Device,
-                );
+                let font = Font::from_swf_tag(gc_context, tag, vec![], encoding, FontType::Device);
                 let name = font.descriptor().name().to_owned();
                 let is_bold = font.descriptor().bold();
                 let is_italic = font.descriptor().italic();

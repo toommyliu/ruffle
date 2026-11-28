@@ -3963,7 +3963,6 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         };
         let font_object = Font::from_swf_tag(
             context.gc(),
-            context.renderer,
             font,
             vec![],
             reader.encoding(),
@@ -3984,7 +3983,6 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let font_id = font.id;
         let font_object = Font::from_swf_tag(
             context.gc(),
-            context.renderer,
             font,
             shapes
                 .into_iter()
@@ -4008,7 +4006,6 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let font_id = font.id;
         let font_object = Font::from_swf_tag(
             context.gc(),
-            context.renderer,
             font,
             shapes
                 .into_iter()

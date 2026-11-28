@@ -2722,7 +2722,7 @@ impl Player {
         self.mutate_with_update_context(|context| {
             context
                 .library
-                .register_device_font(context.gc(), context.renderer, definition);
+                .register_device_font(context.gc(), definition);
         });
     }
 

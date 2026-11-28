@@ -22,7 +22,6 @@ use crate::prelude::*;
 use crate::string::WStr;
 use crate::tag_utils::SwfSlice;
 use gc_arena::{Collect, Gc, Mutation};
-use ruffle_render::backend::RenderBackend;
 use std::hash::{Hash, Hasher};
 
 pub use swf::TextGridFit;
@@ -349,7 +348,6 @@ impl<'gc> Font<'gc> {
 
     pub fn from_swf_tag(
         gc_context: &Mutation<'gc>,
-        renderer: &mut dyn RenderBackend,
         tag: swf::Font,
         shapes: Vec<SwfSlice>,
         encoding: &'static swf::Encoding,
@@ -376,17 +374,10 @@ impl<'gc> Font<'gc> {
                 let character = char::from_u32(code as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
                 code_point_to_glyph.insert(code, index);
 
-                let glyph = match shapes.next() {
+                match shapes.next() {
                     Some(shape) => Glyph::from_swf_shape(character, &swf_glyph, shape),
                     None => Glyph::from_swf(character, swf_glyph),
-                };
-
-                // Eager-load ASCII characters.
-                if code < 128 {
-                    glyph.glyph_render_data(renderer);
                 }
-
-                glyph
             })
             .collect();
 

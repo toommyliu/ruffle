@@ -57,14 +57,8 @@ impl<'gc> LayoutContext<'gc> for UpdateContext<'gc> {
         is_bold: bool,
         is_italic: bool,
     ) -> Vec<Font<'gc>> {
-        self.library.default_font(
-            name,
-            is_bold,
-            is_italic,
-            self.ui,
-            self.renderer,
-            self.gc_context,
-        )
+        self.library
+            .default_font(name, is_bold, is_italic, self.ui, self.gc_context)
     }
 
     fn get_or_sort_device_fonts(
@@ -73,14 +67,8 @@ impl<'gc> LayoutContext<'gc> for UpdateContext<'gc> {
         is_bold: bool,
         is_italic: bool,
     ) -> Vec<Font<'gc>> {
-        self.library.get_or_sort_device_fonts(
-            name,
-            is_bold,
-            is_italic,
-            self.ui,
-            self.renderer,
-            self.gc_context,
-        )
+        self.library
+            .get_or_sort_device_fonts(name, is_bold, is_italic, self.ui, self.gc_context)
     }
 }
 
@@ -108,14 +96,8 @@ impl<'gc> LayoutContext<'gc> for RenderContext<'_, 'gc> {
         is_bold: bool,
         is_italic: bool,
     ) -> Vec<Font<'gc>> {
-        self.library.default_font(
-            name,
-            is_bold,
-            is_italic,
-            self.ui,
-            self.renderer,
-            self.gc_context,
-        )
+        self.library
+            .default_font(name, is_bold, is_italic, self.ui, self.gc_context)
     }
 
     fn get_or_sort_device_fonts(
@@ -124,13 +106,7 @@ impl<'gc> LayoutContext<'gc> for RenderContext<'_, 'gc> {
         is_bold: bool,
         is_italic: bool,
     ) -> Vec<Font<'gc>> {
-        self.library.get_or_sort_device_fonts(
-            name,
-            is_bold,
-            is_italic,
-            self.ui,
-            self.renderer,
-            self.gc_context,
-        )
+        self.library
+            .get_or_sort_device_fonts(name, is_bold, is_italic, self.ui, self.gc_context)
     }
 }
