@@ -4,7 +4,7 @@ use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain};
 use crate::backend::audio::SoundHandle;
 use crate::character::Character;
 
-use crate::display_object::{Bitmap, Graphic, MorphShape, Text};
+use crate::display_object::{Bitmap, GraphicDefinition, MorphShape, Text};
 use crate::expiring::ExpiringValues;
 use crate::font::{Font, FontDescriptor, FontLike, FontQuery, FontType};
 use crate::prelude::*;
@@ -341,9 +341,9 @@ impl<'gc> MovieLibrary<'gc> {
         self.fonts.all()
     }
 
-    /// Returns the `Graphic` with the given character ID.
-    /// Returns `None` if the ID does not exist or is not a `Graphic`.
-    pub fn get_graphic(&self, id: CharacterId) -> Option<Graphic<'gc>> {
+    /// Returns the shape with the given character ID.
+    /// Returns `None` if the ID does not exist or is not a shape.
+    pub fn get_graphic(&self, id: CharacterId) -> Option<GraphicDefinition<'gc>> {
         if let Some(&Character::Graphic(graphic)) = self.characters.get(&id) {
             Some(graphic)
         } else {

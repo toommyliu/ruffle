@@ -24,7 +24,7 @@ use crate::display_object::interactive::{
 };
 use crate::display_object::{
     Avm1Button, Avm1TextFieldBinding, Avm2Button, BoundsMode, DisplayObjectBase, DisplayObjectPtr,
-    EditText, GlobalMatrixCache, Graphic, MorphShape, Text, Video,
+    EditText, GlobalMatrixCache, GraphicDefinition, MorphShape, Text, Video,
 };
 use crate::drawing::Drawing;
 use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult};
@@ -3685,7 +3685,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let tag = self.swf.resize_to_reader(reader);
         let header = reader.read_define_shape_header(version)?;
         let id = header.id;
-        let graphic = Graphic::from_swf_tag(context, &header, tag, version);
+        let graphic = GraphicDefinition::from_swf_tag(context.gc(), &header, tag, version);
         self.library_mut(context)
             .register_character(id, Character::Graphic(graphic));
         Ok(())

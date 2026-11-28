@@ -21,7 +21,7 @@ use ruffle_render::backend::ShapeHandle;
 use ruffle_render::backend::null::NullBitmapSource;
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::scale9::Scale9;
-use std::cell::{OnceCell, Ref, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -52,10 +52,31 @@ pub struct GraphicData<'gc> {
     sliced: SlicedTessellation,
 }
 
-impl<'gc> Graphic<'gc> {
-    /// Construct a `Graphic` from it's associated `Shape` tag.
+/// A shape in a movie's library. Placing it makes a `Graphic` that shares its art.
+#[derive(Clone, Collect, Copy)]
+#[collect(no_drop)]
+pub struct GraphicDefinition<'gc>(Gc<'gc, GraphicDefinitionData<'gc>>);
+
+impl fmt::Debug for GraphicDefinition<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphicDefinition")
+            .field("ptr", &Gc::as_ptr(self.0))
+            .finish()
+    }
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+struct GraphicDefinitionData<'gc> {
+    shared: Gc<'gc, GraphicShared>,
+    class: Lock<Option<Avm2ClassObject<'gc>>>,
+    #[collect(require_static)]
+    scaling_grid: Cell<Rectangle<Twips>>,
+}
+
+impl<'gc> GraphicDefinition<'gc> {
     pub fn from_swf_tag(
-        context: &mut UpdateContext<'gc>,
+        mc: &Mutation<'gc>,
         header: &swf::ShapeHeader,
         tag: SwfSlice,
         tag_version: u8,
@@ -71,13 +92,47 @@ impl<'gc> Graphic<'gc> {
             tag_version,
             scaled_handle: RefCell::new(TessellationCache::new()),
         };
+        GraphicDefinition(Gc::new(
+            mc,
+            GraphicDefinitionData {
+                shared: Gc::new(mc, shared),
+                class: Lock::new(None),
+                scaling_grid: Default::default(),
+            },
+        ))
+    }
 
+    pub fn instantiate(self, mc: &Mutation<'gc>) -> Graphic<'gc> {
+        let graphic = Graphic::new(mc, self.0.shared, self.0.class.get());
+        graphic.set_scaling_grid(self.0.scaling_grid.get());
+        graphic
+    }
+
+    pub fn set_avm2_class(self, mc: &Mutation<'gc>, class: Avm2ClassObject<'gc>) {
+        unlock!(Gc::write(mc, self.0), GraphicDefinitionData, class).set(Some(class));
+    }
+
+    pub fn set_scaling_grid(self, rect: Rectangle<Twips>) {
+        self.0.scaling_grid.set(rect);
+    }
+
+    pub(crate) fn library_evidence(self) -> [Gc<'gc, ()>; 2] {
+        [Gc::erase(self.0), Gc::erase(self.0.shared)]
+    }
+}
+
+impl<'gc> Graphic<'gc> {
+    fn new(
+        mc: &Mutation<'gc>,
+        shared: Gc<'gc, GraphicShared>,
+        class: Option<Avm2ClassObject<'gc>>,
+    ) -> Self {
         Graphic(Gc::new(
-            context.gc(),
+            mc,
             GraphicData {
                 base: Default::default(),
-                shared: Lock::new(Gc::new(context.gc(), shared)),
-                class: Lock::new(None),
+                shared: Lock::new(shared),
+                class: Lock::new(class),
                 avm2_object: Lock::new(None),
                 drawing: OnceCell::new(),
                 sliced: Default::default(),
@@ -98,34 +153,11 @@ impl<'gc> Graphic<'gc> {
             tag_version: 1,
             scaled_handle: RefCell::new(TessellationCache::new()),
         };
-
-        Graphic(Gc::new(
-            context.gc(),
-            GraphicData {
-                base: Default::default(),
-                shared: Lock::new(Gc::new(context.gc(), shared)),
-                class: Lock::new(None),
-                avm2_object: Lock::new(None),
-                drawing: OnceCell::new(),
-                sliced: Default::default(),
-            },
-        ))
-    }
-
-    pub(crate) fn library_evidence(self) -> [Gc<'gc, ()>; 2] {
-        [Gc::erase(self.0), Gc::erase(self.0.shared.get())]
-    }
-
-    pub fn instantiate(self, mc: &Mutation<'gc>) -> Self {
-        Self(Gc::new(mc, (*self.0).clone()))
+        Self::new(context.gc(), Gc::new(context.gc(), shared), None)
     }
 
     pub fn drawing_mut(&self) -> RefMut<'_, Drawing> {
         self.0.drawing.get_or_init(Default::default).borrow_mut()
-    }
-
-    pub fn set_avm2_class(self, mc: &Mutation<'gc>, class: Avm2ClassObject<'gc>) {
-        unlock!(Gc::write(mc, self.0), GraphicData, class).set(Some(class));
     }
 
     fn set_shared(self, mc: &Mutation<'gc>, shared: Gc<'gc, GraphicShared>) {
@@ -269,7 +301,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
             .library_for_movie_mut(self.movie())
             .get_graphic(id)
         {
-            self.set_shared(context.gc(), new_graphic.0.shared.get());
+            self.set_shared(context.gc(), new_graphic.0.shared);
             self.0.sliced.clear();
         } else {
             tracing::warn!("PlaceObject: expected Graphic at character ID {}", id);
