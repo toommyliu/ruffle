@@ -10,6 +10,7 @@ use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
 use fnv::FnvHashMap;
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -520,7 +521,7 @@ pub fn dispatch_event<'gc>(
 ) -> bool {
     let target = this.get_slot(slots::TARGET).as_object().unwrap_or(this);
 
-    let mut ancestor_list = Vec::new();
+    let mut ancestor_list = SmallVec::<[Object<'gc>; 16]>::new();
     // Edge case - during button construction, we fire bubbling events for objects
     // that are in the hierarchy (and have `DisplayObject.stage` return the actual stage),
     // but do not yet have their *parent* object constructed. As a result, we walk through
