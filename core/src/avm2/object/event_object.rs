@@ -75,10 +75,18 @@ impl<'gc> EventObject<'gc> {
         bubbles: bool,
         cancelable: bool,
     ) -> EventObject<'gc> {
+        let event_type = AvmString::new_utf8(context.gc(), event_type);
+        Self::bare_event_of_type(context, event_type, bubbles, cancelable)
+    }
+
+    pub fn bare_event_of_type(
+        context: &mut UpdateContext<'gc>,
+        event_type: AvmString<'gc>,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> EventObject<'gc> {
         let class = context.avm2.classes().event;
         let base = ScriptObjectData::new(class);
-
-        let event_type = AvmString::new_utf8(context.gc(), event_type);
 
         let mut event = Event::new(event_type);
         event.set_bubbles(bubbles);

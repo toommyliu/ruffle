@@ -407,6 +407,39 @@ pub fn parent_of(target: Object<'_>) -> Option<Object<'_>> {
     None
 }
 
+/// Whether an event of `event_type` dispatched on `this` would find a listener in any phase: on
+/// `this`, or on an ancestor of its target.
+pub fn has_listener_in_ancestry<'gc>(this: Object<'gc>, event_type: AvmString<'gc>) -> bool {
+    let listens = |dispatcher: Object<'gc>| {
+        dispatcher
+            .get_slot(slots::DISPATCH_LIST)
+            .as_object()
+            .and_then(|list| {
+                list.as_dispatch()
+                    .map(|list| list.has_event_listener(event_type))
+            })
+            .unwrap_or(false)
+    };
+
+    if listens(this) {
+        return true;
+    }
+
+    let target = this.get_slot(slots::TARGET).as_object().unwrap_or(this);
+    let mut parent = target.as_display_object().and_then(|dobj| dobj.parent());
+    while let Some(parent_dobj) = parent {
+        if parent_dobj
+            .object2()
+            .is_some_and(|parent_obj| listens(parent_obj.into()))
+        {
+            return true;
+        }
+        parent = parent_dobj.parent();
+    }
+
+    false
+}
+
 /// Call all of the event handlers on a given target.
 ///
 /// The `target` is the current target of the `event`. `event` must be a valid

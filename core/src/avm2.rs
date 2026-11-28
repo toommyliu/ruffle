@@ -358,6 +358,20 @@ impl<'gc> Avm2<'gc> {
         Self::dispatch_event_internal(context, event, target, false)
     }
 
+    /// Dispatch a bare event of `event_type` on `target`, unless no listener on the target or
+    /// its ancestors would hear it.
+    pub fn dispatch_bare_event_if_heard(
+        context: &mut UpdateContext<'gc>,
+        event_type: AvmString<'gc>,
+        bubbles: bool,
+        target: Object<'gc>,
+    ) {
+        if events::has_listener_in_ancestry(target, event_type) {
+            let event = EventObject::bare_event_of_type(context, event_type, bubbles, false);
+            Self::dispatch_event(context, event, target);
+        }
+    }
+
     /// Simulate dispatching an event.
     ///
     /// This method is similar to [`Self::dispatch_event`],
