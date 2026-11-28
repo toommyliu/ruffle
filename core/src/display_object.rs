@@ -1146,6 +1146,17 @@ pub fn render_base<'gc>(
             transform.matrix = this.base().interpolated_matrix(frame, alpha);
         }
         context.transform_stack.push(&transform);
+
+        // A zero multiplier also cancels every alpha offset further down the tree.
+        let color = &context.transform_stack.transform().color_transform;
+        if color.a_multiply == Fixed8::ZERO
+            && color.a_add <= 0
+            && this.blend_mode() == ExtendedBlendMode::Normal
+            && !context.commands.drawing_mask()
+        {
+            context.transform_stack.pop();
+            return;
+        }
     }
 
     let scale9 = this
