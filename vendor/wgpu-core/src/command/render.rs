@@ -570,6 +570,7 @@ pub(crate) struct VertexSlot {
 #[derive(Debug, Default)]
 pub(crate) struct VertexState {
     slots: [Option<VertexSlot>; hal::MAX_VERTEX_BUFFERS],
+    has_dirty_slots: bool,
     pub(crate) limits: VertexLimits,
 }
 
@@ -586,6 +587,7 @@ impl VertexState {
             range,
             is_dirty: true,
         });
+        self.has_dirty_slots = true;
     }
 
     /// Clear a vertex buffer slot.
@@ -653,6 +655,9 @@ impl VertexState {
     where
         F: FnMut(u32, &Arc<Buffer>, BufferAddress, Option<BufferSize>),
     {
+        if !core::mem::take(&mut self.has_dirty_slots) {
+            return;
+        }
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let Some(slot) = slot.as_mut() else { continue };
             if !slot.is_dirty {
@@ -686,12 +691,23 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
     /// Checked against the pipeline's required slots before each draw call.
     immediate_slots_set: naga::valid::ImmediateSlots,
 
+    /// The draw family the state was found ready for, until a command other than a draw runs.
+    ready_family: Option<DrawCommandFamily>,
+
     active_occlusion_query: Option<(Arc<QuerySet>, u32)>,
     active_pipeline_statistics_query: Option<(Arc<QuerySet>, u32)>,
 }
 
 impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
-    fn is_ready(&self, family: DrawCommandFamily) -> Result<(), DrawError> {
+    fn is_ready(&mut self, family: DrawCommandFamily) -> Result<(), DrawError> {
+        if self.ready_family != Some(family) {
+            self.check_ready(family)?;
+            self.ready_family = Some(family);
+        }
+        Ok(())
+    }
+
+    fn check_ready(&self, family: DrawCommandFamily) -> Result<(), DrawError> {
         if let Some(pipeline) = self.pipeline.as_ref() {
             self.pass.binder.check_compatibility(pipeline.as_ref())?;
             self.pass.binder.check_late_buffer_bindings()?;
@@ -2400,11 +2416,19 @@ pub(super) fn encode_render_pass(
 
             immediate_slots_set: Default::default(),
 
+            ready_family: None,
+
             active_occlusion_query: None,
             active_pipeline_statistics_query: None,
         };
 
         for command in base.commands.drain(..) {
+            if !matches!(
+                command,
+                ArcRenderCommand::Draw { .. } | ArcRenderCommand::DrawIndexed { .. }
+            ) {
+                state.ready_family = None;
+            }
             match command {
                 ArcRenderCommand::SetBindGroup {
                     index,
