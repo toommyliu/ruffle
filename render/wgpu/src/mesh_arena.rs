@@ -96,9 +96,10 @@ impl BufferArena {
                 mapped_at_creation: false,
             });
             crate::stats::add(&crate::stats::MESH_BUFFER_BYTES, chunk_size as i64);
+            let reserved = size.next_multiple_of(self.alignment).min(chunk_size);
             let mut free = BTreeMap::new();
-            if chunk_size > size {
-                free.insert(size, chunk_size - size);
+            if chunk_size > reserved {
+                free.insert(reserved, chunk_size - reserved);
             }
             let chunk = Chunk {
                 buffer,
@@ -115,7 +116,7 @@ impl BufferArena {
                     state.chunks.len() - 1
                 }
             };
-            (index, 0..size)
+            (index, 0..reserved)
         });
         let entry = state.chunks[chunk]
             .as_mut()
@@ -152,20 +153,21 @@ impl BufferArena {
             let Some(chunk) = chunk else {
                 continue;
             };
-            let found = chunk.free.iter().find_map(|(&start, &len)| {
-                let aligned = start.next_multiple_of(self.alignment);
-                (aligned + size <= start + len).then_some((start, len, aligned))
-            });
-            if let Some((start, len, aligned)) = found {
+            let found = chunk
+                .free
+                .iter()
+                .find(|&(_, &len)| size <= len)
+                .map(|(&start, &len)| (start, len));
+            if let Some((start, len)) = found {
+                debug_assert_eq!(start % self.alignment, 0);
                 chunk.free.remove(&start);
-                if aligned > start {
-                    chunk.free.insert(start, aligned - start);
-                }
-                let end = aligned + size;
+                let end = (start + size)
+                    .next_multiple_of(self.alignment)
+                    .min(start + len);
                 if end < start + len {
                     chunk.free.insert(end, start + len - end);
                 }
-                return Some((index, aligned..end));
+                return Some((index, start..end));
             }
         }
         None
