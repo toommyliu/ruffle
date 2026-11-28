@@ -199,15 +199,11 @@ impl<'gc> Graphic<'gc> {
         // cached tessellation from another instance at a similar scale.
         let shared = self.0.shared.get();
 
-        {
-            let mut cache = shared.scaled_handle.borrow_mut();
-            if let Some(handle) = cache.find_near_and_touch(current_scale) {
-                // Found a cached handle at a similar scale; reuse it.
-                return handle;
-            }
+        if let Some(handle) = shared.scaled_handle.borrow().find(current_scale) {
+            return handle;
         }
 
-        // Retessellate at the new scale
+        let current_scale = TessellationCache::tessellation_scale(current_scale);
         let shape = shared.shape(context.library.decoded_shapes_mut());
         let library = context.library.library_for_movie(shared.tag.movie.clone());
         if let Some(library) = library {
