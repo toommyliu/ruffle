@@ -173,25 +173,35 @@ pub fn get_current_labels<'gc>(
         .as_display_object()
         .and_then(|dobj| dobj.as_movie_clip())
     {
-        let scene = mc.current_scene().unwrap_or_else(|| Scene {
-            name: WString::default(),
-            start: 1,
-            length: mc.header_frames(),
-        });
-        let (from, to) = (scene.start, scene.start + scene.length);
-        let storage = match mc.with_cached_frame_labels(from, to, ArrayStorage::from_args) {
-            Some(storage) => storage,
-            None => {
-                let labels = frame_labels_for_scene(activation, mc, &scene)?;
-                let storage = ArrayStorage::from_args(&labels);
-                mc.set_cached_frame_labels(activation.gc(), from, to, labels.into_boxed_slice());
-                storage
-            }
-        };
+        let scene = current_scene(mc);
+        let storage = current_frame_labels(activation, mc, &scene)?;
         return Ok(ArrayObject::from_storage(activation.context, storage).into());
     }
 
     Ok(Value::Undefined)
+}
+
+fn current_scene(mc: MovieClip<'_>) -> Scene {
+    mc.current_scene().unwrap_or_else(|| Scene {
+        name: WString::default(),
+        start: 1,
+        length: mc.header_frames(),
+    })
+}
+
+fn current_frame_labels<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    mc: MovieClip<'gc>,
+    scene: &Scene,
+) -> Result<ArrayStorage<'gc>, Error<'gc>> {
+    let (from, to) = (scene.start, scene.start + scene.length);
+    if let Some(storage) = mc.with_cached_frame_labels(from, to, ArrayStorage::from_args) {
+        return Ok(storage);
+    }
+    let labels = frame_labels_for_scene(activation, mc, scene)?;
+    let storage = ArrayStorage::from_args(&labels);
+    mc.set_cached_frame_labels(activation.gc(), from, to, labels.into_boxed_slice());
+    Ok(storage)
 }
 
 /// Implements `currentScene`.
@@ -206,17 +216,13 @@ pub fn get_current_scene<'gc>(
         .as_display_object()
         .and_then(|dobj| dobj.as_movie_clip())
     {
-        let scene = mc.current_scene().unwrap_or_else(|| Scene {
-            name: WString::default(),
-            start: 1,
-            length: mc.header_frames(),
-        });
-        let (scene_name, scene_length, scene_labels) = labels_for_scene(activation, mc, &scene)?;
+        let scene = current_scene(mc);
+        let labels = current_frame_labels(activation, mc, &scene)?;
         let scene_class = activation.context.avm2.classes().scene;
         let args = [
-            AvmString::new_utf8(activation.gc(), scene_name).into(),
-            scene_labels.into(),
-            scene_length.into(),
+            AvmString::new(activation.gc(), scene.name).into(),
+            ArrayObject::from_storage(activation.context, labels).into(),
+            scene.length.into(),
         ];
 
         let scene = scene_class.construct(activation, &args)?;
