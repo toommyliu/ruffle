@@ -81,6 +81,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     // This is currently unused - we just store it to report in
     // `get_viewport_dimensions`
     viewport_scale_factor: f64,
+    memory_pressure: bool,
     texture_pool: TexturePool,
     offscreen_texture_pool: TexturePool,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
@@ -336,6 +337,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             meshes: Vec::new(),
             shape_tessellator: ShapeTessellator::new(),
             viewport_scale_factor: 1.0,
+            memory_pressure: false,
             texture_pool: TexturePool::new(),
             offscreen_texture_pool: TexturePool::new(),
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
@@ -1088,8 +1090,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         self.viewport_scale_factor = dimensions.scale_factor;
         // Only `submit_frame` uses this pool, and it submits what it records.
-        self.texture_pool.destroy_idle_textures();
-        self.texture_pool = TexturePool::new();
+        self.texture_pool.clear();
     }
 
     fn create_context3d(
@@ -1232,13 +1233,20 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 self.active_frame.submit_direct(&self.descriptors);
             }
         }
-        self.offscreen_texture_pool.end_frame(
-            OFFSCREEN_TEXTURE_MAX_IDLE_FRAMES,
-            TEXTURE_POOL_MAX_IDLE_BYTES,
-        );
-        self.texture_pool
-            .end_frame(TEXTURE_MAX_IDLE_FRAMES, TEXTURE_POOL_MAX_IDLE_BYTES);
-        self.mesh_buffers.end_frame();
+        if self.memory_pressure {
+            self.texture_pool.clear();
+            self.offscreen_texture_pool.clear();
+            self.offscreen_buffer_pool.destroy_available();
+            self.mesh_buffers.release_after_submit();
+        } else {
+            self.offscreen_texture_pool.end_frame(
+                OFFSCREEN_TEXTURE_MAX_IDLE_FRAMES,
+                TEXTURE_POOL_MAX_IDLE_BYTES,
+            );
+            self.texture_pool
+                .end_frame(TEXTURE_MAX_IDLE_FRAMES, TEXTURE_POOL_MAX_IDLE_BYTES);
+            self.mesh_buffers.end_frame();
+        }
         self.dropped_textures.destroy();
         self.descriptors
             .scratch
@@ -1445,6 +1453,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
     fn is_offscreen_supported(&self) -> bool {
         true
+    }
+
+    fn set_memory_pressure(&mut self, active: bool) {
+        self.memory_pressure = active;
     }
 
     fn release_pooled_resources(&mut self) {

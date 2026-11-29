@@ -81,6 +81,8 @@ pub trait RenderBackend: Any {
         false
     }
 
+    fn set_memory_pressure(&mut self, _active: bool) {}
+
     fn release_pooled_resources(&mut self) {}
 
     fn submit_frame(

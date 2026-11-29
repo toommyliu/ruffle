@@ -129,6 +129,11 @@ impl TexturePool {
         self.frame += 1;
     }
 
+    pub fn clear(&mut self) {
+        self.destroy_idle_textures();
+        *self = Self::new();
+    }
+
     pub fn destroy_idle_textures(&self) {
         for pool in self.pools.values() {
             pool.destroy_available();
