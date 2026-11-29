@@ -15,7 +15,6 @@ use gc_arena::barrier::{field, unlock};
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use std::collections::HashMap;
-use std::rc::Rc;
 
 #[derive(Collect, Clone, Copy)]
 #[collect(no_drop)]
@@ -40,8 +39,91 @@ struct VTableData<'gc> {
     /// slot_table is indexed by `slot_id`
     slot_table: Box<[SlotInfo<'gc>]>,
 
-    /// method_table is indexed by `disp_id`
-    method_table: Rc<[ClassBoundMethod<'gc>]>,
+    method_table: MethodTable<'gc>,
+
+    flattened_methods: Lock<Option<Gc<'gc, Box<[ClassBoundMethod<'gc>]>>>>,
+}
+
+#[derive(Collect, Default)]
+#[collect(no_drop)]
+struct MethodTable<'gc> {
+    inherited: Option<Gc<'gc, Box<[ClassBoundMethod<'gc>]>>>,
+    /// Sorted.
+    override_ids: Box<[usize]>,
+    overrides: Box<[ClassBoundMethod<'gc>]>,
+    declared: Box<[ClassBoundMethod<'gc>]>,
+}
+
+struct MethodTableBuilder<'gc> {
+    inherited: Option<Gc<'gc, Box<[ClassBoundMethod<'gc>]>>>,
+    overrides: Vec<(usize, ClassBoundMethod<'gc>)>,
+    declared: Vec<ClassBoundMethod<'gc>>,
+}
+
+impl<'gc> MethodTableBuilder<'gc> {
+    fn inherited_len(&self) -> usize {
+        self.inherited.map_or(0, |methods| methods.len())
+    }
+
+    fn set(&mut self, disp_id: usize, method: ClassBoundMethod<'gc>) {
+        if let Some(index) = disp_id.checked_sub(self.inherited_len()) {
+            self.declared[index] = method;
+        } else if let Some((_, overridden)) =
+            self.overrides.iter_mut().find(|(id, _)| *id == disp_id)
+        {
+            *overridden = method;
+        } else {
+            self.overrides.push((disp_id, method));
+        }
+    }
+
+    fn push(&mut self, method: ClassBoundMethod<'gc>) -> usize {
+        let disp_id = self.inherited_len() + self.declared.len();
+        self.declared.push(method);
+        disp_id
+    }
+
+    fn build(mut self) -> MethodTable<'gc> {
+        self.overrides.sort_by_key(|(disp_id, _)| *disp_id);
+        let (override_ids, overrides) = self.overrides.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+        MethodTable {
+            inherited: self.inherited,
+            override_ids: override_ids.into_boxed_slice(),
+            overrides: overrides.into_boxed_slice(),
+            declared: self.declared.into_boxed_slice(),
+        }
+    }
+}
+
+impl<'gc> MethodTable<'gc> {
+    fn inherited(&self) -> &'gc [ClassBoundMethod<'gc>] {
+        self.inherited
+            .map_or(&[], |methods| &Gc::as_ref(methods)[..])
+    }
+
+    fn get(&'gc self, disp_id: usize) -> Option<&'gc ClassBoundMethod<'gc>> {
+        let inherited = self.inherited();
+        match disp_id.checked_sub(inherited.len()) {
+            Some(index) => self.declared.get(index),
+            None => match self.override_ids.binary_search(&disp_id) {
+                Ok(index) => Some(&self.overrides[index]),
+                Err(_) => inherited.get(disp_id),
+            },
+        }
+    }
+
+    fn adds_nothing(&self) -> bool {
+        self.overrides.is_empty() && self.declared.is_empty()
+    }
+
+    fn to_vec(&self) -> Vec<ClassBoundMethod<'gc>> {
+        let mut methods = self.inherited().to_vec();
+        for (disp_id, method) in self.override_ids.iter().zip(&self.overrides) {
+            methods[*disp_id] = method.clone();
+        }
+        methods.extend_from_slice(&self.declared);
+        methods
+    }
 }
 
 impl PartialEq for VTable<'_> {
@@ -190,11 +272,24 @@ impl<'gc> VTable<'gc> {
     }
 
     pub fn get_method(self, disp_id: usize) -> Option<Method<'gc>> {
-        self.0.method_table.get(disp_id).cloned().map(|x| x.method)
+        self.get_full_method(disp_id).map(|x| x.method)
     }
 
     pub fn get_full_method(self, disp_id: usize) -> Option<&'gc ClassBoundMethod<'gc>> {
         Gc::as_ref(self.0).method_table.get(disp_id)
+    }
+
+    fn flattened_methods(self, mc: &Mutation<'gc>) -> Gc<'gc, Box<[ClassBoundMethod<'gc>]>> {
+        if let Some(methods) = self.0.flattened_methods.get() {
+            return methods;
+        }
+        let table = &self.0.method_table;
+        let methods = match table.inherited {
+            Some(inherited) if table.adds_nothing() => inherited,
+            _ => Gc::new(mc, table.to_vec().into_boxed_slice()),
+        };
+        unlock!(Gc::write(mc, self.0), VTableData, flattened_methods).set(Some(methods));
+        methods
     }
 
     pub fn slot_count(self) -> usize {
@@ -221,9 +316,25 @@ impl<'gc> VTable<'gc> {
     }
 
     pub fn replace_scopes_with(self, mc: &Mutation<'gc>, new_scope: ScopeChain<'gc>) {
-        let methods = field!(Gc::write(mc, self.0), VTableData, method_table).as_deref();
-        for i in 0..methods.len() {
-            unlock!(&methods[i], ClassBoundMethod, scope).set(Some(new_scope));
+        let this = Gc::write(mc, self.0);
+        let table = field!(this, VTableData, method_table);
+        let flattened = self
+            .0
+            .flattened_methods
+            .get()
+            .filter(|methods| {
+                !(self.0.method_table.inherited)
+                    .is_some_and(|inherited| Gc::ptr_eq(*methods, inherited))
+            })
+            .map(|methods| Gc::write(mc, methods).as_deref());
+        let tables = [
+            field!(table, MethodTable, overrides).as_deref(),
+            field!(table, MethodTable, declared).as_deref(),
+        ];
+        for methods in tables.into_iter().chain(flattened) {
+            for i in 0..methods.len() {
+                unlock!(&methods[i], ClassBoundMethod, scope).set(Some(new_scope));
+            }
         }
     }
 
@@ -290,13 +401,11 @@ impl<'gc> VTable<'gc> {
         let mut slot_metadata_table = HashMap::new();
         let mut disp_metadata_table = HashMap::new();
         let mut slot_table = Vec::new();
-        let mut method_table = Vec::new();
-        let declares_methods = defining_class_def.traits().iter().any(|trait_data| {
-            matches!(
-                trait_data.kind(),
-                TraitKind::Method { .. } | TraitKind::Getter { .. } | TraitKind::Setter { .. }
-            )
-        });
+        let mut method_table = MethodTableBuilder {
+            inherited: superclass_vtable.map(|vtable| vtable.flattened_methods(mc)),
+            overrides: Vec::new(),
+            declared: Vec::new(),
+        };
 
         // Subclasses cannot "override" slots in superclasses, so we only
         // maintain the list of slots that were declared by the subclass. At the
@@ -309,9 +418,6 @@ impl<'gc> VTable<'gc> {
             slot_metadata_table = superclass_vtable.0.slot_metadata_table.clone();
             disp_metadata_table = superclass_vtable.0.disp_metadata_table.clone();
             slot_table.extend_from_slice(&superclass_vtable.0.slot_table);
-            if declares_methods {
-                method_table.extend_from_slice(&superclass_vtable.0.method_table);
-            }
 
             first_slot_offset = superclass_vtable.slot_count();
 
@@ -360,13 +466,12 @@ impl<'gc> VTable<'gc> {
                                 disp_metadata_table.insert(*disp_id, metadata);
                             }
 
-                            method_table[*disp_id] = entry;
+                            method_table.set(*disp_id, entry);
                         }
                         // note: ideally overwriting other property types
                         // should be a VerifyError
                         None => {
-                            let disp_id = method_table.len();
-                            method_table.push(entry);
+                            let disp_id = method_table.push(entry);
                             resolved_traits
                                 .insert(trait_data.name(), Property::new_method(disp_id));
 
@@ -393,20 +498,18 @@ impl<'gc> VTable<'gc> {
                                 disp_metadata_table.insert(*disp_id, metadata);
                             }
 
-                            method_table[*disp_id] = entry;
+                            method_table.set(*disp_id, entry);
                         }
                         Some(Property::Virtual { get, .. }) => {
-                            let disp_id = method_table.len();
+                            let disp_id = method_table.push(entry);
                             *get = Some(disp_id);
-                            method_table.push(entry);
 
                             if let Some(metadata) = trait_data.metadata() {
                                 disp_metadata_table.insert(disp_id, metadata);
                             }
                         }
                         None => {
-                            let disp_id = method_table.len();
-                            method_table.push(entry);
+                            let disp_id = method_table.push(entry);
                             resolved_traits
                                 .insert(trait_data.name(), Property::new_getter(disp_id));
 
@@ -433,11 +536,10 @@ impl<'gc> VTable<'gc> {
                                 disp_metadata_table.insert(*disp_id, metadata);
                             }
 
-                            method_table[*disp_id] = entry;
+                            method_table.set(*disp_id, entry);
                         }
                         Some(Property::Virtual { set, .. }) => {
-                            let disp_id = method_table.len();
-                            method_table.push(entry);
+                            let disp_id = method_table.push(entry);
                             *set = Some(disp_id);
 
                             if let Some(metadata) = trait_data.metadata() {
@@ -445,8 +547,7 @@ impl<'gc> VTable<'gc> {
                             }
                         }
                         None => {
-                            let disp_id = method_table.len();
-                            method_table.push(entry);
+                            let disp_id = method_table.push(entry);
                             resolved_traits
                                 .insert(trait_data.name(), Property::new_setter(disp_id));
 
@@ -553,12 +654,8 @@ impl<'gc> VTable<'gc> {
             slot_metadata_table,
             disp_metadata_table,
             slot_table: slot_table.into_boxed_slice(),
-            method_table: match superclass_vtable {
-                Some(superclass_vtable) if !declares_methods => {
-                    superclass_vtable.0.method_table.clone()
-                }
-                _ => method_table.into(),
-            },
+            method_table: method_table.build(),
+            flattened_methods: Lock::new(None),
         })
     }
 
