@@ -14,9 +14,6 @@ const RETESSELLATION_SCALE_THRESHOLD_INVERSE: f32 = 1.0 / RETESSELLATION_SCALE_T
 /// The maximum number of retessellated shapes to cache per original shape.
 const RETESSELLATION_CACHE_SIZE: usize = 4;
 
-/// The coarsest scale a shape is tessellated at.
-const MIN_TESSELLATION_SCALE: f32 = 1.0;
-
 /// A shape's tessellations at different scales. A tessellation draws correctly at any scale
 /// below its own, so the cache drops its coarsest entry when it's full and never retessellates
 /// for a scale it has already covered.
@@ -30,11 +27,6 @@ impl TessellationCache {
         Self {
             entries: std::array::from_fn(|_| None),
         }
-    }
-
-    /// The scale to tessellate at when no cached tessellation covers `target_scale`.
-    pub(crate) fn tessellation_scale(target_scale: f32) -> f32 {
-        target_scale.max(MIN_TESSELLATION_SCALE)
     }
 
     /// The coarsest cached tessellation that covers `target_scale`.

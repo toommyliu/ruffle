@@ -203,7 +203,6 @@ impl<'gc> Graphic<'gc> {
             return handle;
         }
 
-        let current_scale = TessellationCache::tessellation_scale(current_scale);
         let shape = shared.shape(context.library.decoded_shapes_mut());
         let library = context.library.library_for_movie(shared.tag.movie.clone());
         if let Some(library) = library {
