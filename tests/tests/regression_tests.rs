@@ -122,6 +122,15 @@ fn main() {
         ));
     }
 
+    #[cfg(feature = "imgtests")]
+    {
+        let env = env.clone();
+        runner.with_additional_test(Trial::ignorable_test(
+            "memory_pressure_cached_masks",
+            move || memory_pressure_cached_masks(&env),
+        ));
+    }
+
     let conclusion = runner.run();
 
     // Workaround for shutdown races on slow / software GPU drivers; see
@@ -129,6 +138,55 @@ fn main() {
     env.flush_gpu_with_timeout(std::time::Duration::from_secs(15));
 
     conclusion.exit()
+}
+
+#[cfg(feature = "imgtests")]
+fn memory_pressure_cached_masks(
+    env: &NativeEnvironment,
+) -> Result<libtest_mimic::Completion, libtest_mimic::Failed> {
+    use libtest_mimic::Completion;
+    use ruffle_core::PlayerBuilder;
+    use ruffle_core::focus_tracker::{TDisplayObject, TDisplayObjectContainer};
+    use ruffle_core::limits::ExecutionLimit;
+    use ruffle_core::tag_utils::SwfMovie;
+    use ruffle_test_framework::environment::Environment;
+
+    let Some((capture, renderer)) = env.create_renderer(80, 40) else {
+        return Ok(Completion::ignored_with("No renderer available"));
+    };
+    let movie = SwfMovie::from_data(
+        include_bytes!("swfs/visual/cache_as_bitmap/cab_mask_filters/test.swf"),
+        "file:///test.swf".to_string(),
+        None,
+        None,
+    )?;
+    let player = PlayerBuilder::new()
+        .with_boxed_renderer(renderer)
+        .with_viewport_dimensions(80, 40, 1.0)
+        .with_movie(movie)
+        .build();
+    let mut player = player.lock().unwrap();
+    assert!(player.preload(&mut ExecutionLimit::none()));
+    player.run_frame();
+    player.mutate_with_update_context(|context| {
+        let root = context.stage.root_clip().unwrap().as_container().unwrap();
+        for object in root.iter_render_list() {
+            if object.is_bitmap_cached_preference() && object.masker().is_some() {
+                object.set_opaque_background(Some(ruffle_core::Color::RED));
+            }
+        }
+    });
+    player.render();
+    let expected = capture.capture(player.renderer_mut());
+    assert!(expected.pixels().any(|p| p != expected.get_pixel(0, 0)));
+
+    for pressure in [true, true, false] {
+        player.set_memory_pressure(pressure);
+        player.render();
+        let actual = capture.capture(player.renderer_mut());
+        assert!(actual == expected, "Image changed with pressure={pressure}");
+    }
+    Ok(Completion::Completed)
 }
 
 /// The default filter used when `RUST_LOG` isn't set.

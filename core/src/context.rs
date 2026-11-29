@@ -573,6 +573,7 @@ impl Default for ActionQueue<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BitmapCacheMode {
     Stage,
+    StageFiltersOnly,
     Draw,
 }
 

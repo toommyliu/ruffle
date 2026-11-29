@@ -1172,14 +1172,15 @@ pub fn render_base<'gc>(
 
     let cached = match context.bitmap_cache {
         BitmapCacheMode::Stage => this.is_bitmap_cached(),
-        BitmapCacheMode::Draw => {
-            options.apply_transform && this.filters().iter().any(|filter| !filter.impotent())
-        }
+        BitmapCacheMode::Draw if !options.apply_transform => false,
+        _ => this.filters().iter().any(|filter| !filter.impotent()),
     };
     let cache_info = if cached {
         let base_transform = context.transform_stack.transform();
         let view_matrix = match context.bitmap_cache {
-            BitmapCacheMode::Stage => context.stage.view_matrix(),
+            BitmapCacheMode::Stage | BitmapCacheMode::StageFiltersOnly => {
+                context.stage.view_matrix()
+            }
             BitmapCacheMode::Draw => Matrix::IDENTITY,
         };
         let bounds: Rectangle<Twips> = this.render_bounds_with_transform(
@@ -1221,26 +1222,28 @@ pub fn render_base<'gc>(
             let actual_width = filter_rect.width() as u32;
             let actual_height = filter_rect.height() as u32;
             let bitmap = match context.bitmap_cache {
-                BitmapCacheMode::Stage => this.base().bitmap_cache_mut().and_then(|mut cache| {
-                    let dirty = cache.is_dirty(&base_transform.matrix, width, height);
-                    if dirty {
-                        cache.update(
-                            context.gc_context,
-                            context.renderer,
-                            base_transform.matrix,
-                            width,
-                            height,
-                            actual_width,
-                            actual_height,
-                            draw_offset,
-                            this.swf_version(),
-                            exact_size,
-                        );
-                    }
-                    cache
-                        .bitmap(context.library.cache_textures_mut())
-                        .map(|bitmap| (bitmap, dirty))
-                }),
+                BitmapCacheMode::Stage | BitmapCacheMode::StageFiltersOnly => {
+                    this.base().bitmap_cache_mut().and_then(|mut cache| {
+                        let dirty = cache.is_dirty(&base_transform.matrix, width, height);
+                        if dirty {
+                            cache.update(
+                                context.gc_context,
+                                context.renderer,
+                                base_transform.matrix,
+                                width,
+                                height,
+                                actual_width,
+                                actual_height,
+                                draw_offset,
+                                this.swf_version(),
+                                exact_size,
+                            );
+                        }
+                        cache
+                            .bitmap(context.library.cache_textures_mut())
+                            .map(|bitmap| (bitmap, dirty))
+                    })
+                }
                 BitmapCacheMode::Draw => NonZero::new(actual_width)
                     .zip(NonZero::new(actual_height))
                     .filter(|_| context.renderer.is_offscreen_supported())
@@ -1275,7 +1278,7 @@ pub fn render_base<'gc>(
                 },
             })
         } else {
-            if context.bitmap_cache == BitmapCacheMode::Stage
+            if context.bitmap_cache != BitmapCacheMode::Draw
                 && let Some(mut cache) = this.base().bitmap_cache_mut()
             {
                 if !cache.warned_for_oversize {
@@ -1367,22 +1370,27 @@ pub fn render_base<'gc>(
             &options,
         );
     } else {
-        if let Some(background) = this.opaque_background() {
-            // This is intended for use with cacheAsBitmap, but can be set for non-cached objects too
-            // It wants the entire bounding box to be cleared before any draws happen
-            let bounds: Rectangle<Twips> = this.render_bounds_with_transform(
-                &context.transform_stack.transform().matrix,
-                true,
-                &context.stage.view_matrix(),
-            );
-            context
-                .commands
-                .draw_rect(background, Matrix::create_box_from_rectangle(&bounds));
-        }
+        let masked_background = this.opaque_background().and_then(|background| {
+            if context.bitmap_cache == BitmapCacheMode::StageFiltersOnly
+                && !cached
+                && this.is_bitmap_cached()
+            {
+                Some(background)
+            } else {
+                draw_opaque_background(this, context, background, true);
+                None
+            }
+        });
         apply_standard_mask_and_scroll(
             this,
             context,
-            |context| this.render_self(context),
+            |context| {
+                if let Some(background) = masked_background {
+                    let color = &context.transform_stack.transform().color_transform * background;
+                    draw_opaque_background(this, context, color, false);
+                }
+                this.render_self(context);
+            },
             &options,
         );
     }
@@ -1414,6 +1422,22 @@ pub fn render_base<'gc>(
     if options.apply_transform {
         context.transform_stack.pop();
     }
+}
+
+fn draw_opaque_background<'gc>(
+    object: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+    color: Color,
+    include_own_filters: bool,
+) {
+    let bounds = object.render_bounds_with_transform(
+        &context.transform_stack.transform().matrix,
+        include_own_filters,
+        &context.stage.view_matrix(),
+    );
+    context
+        .commands
+        .draw_rect(color, Matrix::create_box_from_rectangle(&bounds));
 }
 
 fn is_in_subtree<'gc>(object: DisplayObject<'gc>, root: DisplayObject<'gc>) -> bool {

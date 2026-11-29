@@ -386,6 +386,7 @@ pub struct Player {
 
     run_state: RunState,
     needs_render: bool,
+    memory_pressure: bool,
     gc_requested: bool,
     last_requested_gc: Option<Instant>,
 
@@ -2201,7 +2202,11 @@ impl Player {
                 ui: this.ui.deref(),
                 transform_stack: &mut this.transform_stack,
                 is_offscreen: false,
-                bitmap_cache: BitmapCacheMode::Stage,
+                bitmap_cache: if this.memory_pressure {
+                    BitmapCacheMode::StageFiltersOnly
+                } else {
+                    BitmapCacheMode::Stage
+                },
                 stage,
                 scale9: None,
                 interpolation,
@@ -2228,6 +2233,9 @@ impl Player {
 
             gc_root.library.sweep_font_caches();
             gc_root.library.end_frame();
+            if this.memory_pressure {
+                gc_root.library.drop_unused_since_last_frame();
+            }
 
             (cache_draws, commands)
         });
@@ -2589,6 +2597,22 @@ impl Player {
     pub fn collect_garbage(&mut self) {
         collect_garbage(&mut self.gc_arena.borrow_mut(), true);
         self.unregister_freed_sounds();
+    }
+
+    /// Changing the policy invalidates bitmap caches, including filtered parents of cached children.
+    /// Entering pressure also performs a one-time memory release.
+    pub fn set_memory_pressure(&mut self, active: bool) {
+        if self.memory_pressure == active {
+            return;
+        }
+
+        self.memory_pressure = active;
+        self.needs_render = true;
+        self.enter_arena_mut(|_, root, _| root.library.cache_textures_mut().clear());
+        self.renderer.set_memory_pressure(active);
+        if active {
+            self.release_memory();
+        }
     }
 
     pub fn release_memory(&mut self) {
@@ -3283,6 +3307,7 @@ impl PlayerBuilder {
                     RunState::Suspended
                 },
                 needs_render: true,
+                memory_pressure: false,
                 gc_requested: false,
                 last_requested_gc: None,
                 self_reference: self_ref.clone(),

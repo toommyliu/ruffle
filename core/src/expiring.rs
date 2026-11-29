@@ -63,21 +63,25 @@ impl<T> ExpiringValues<T> {
         }
         self.frame = self.frame.wrapping_add(1);
         if self.frame.is_multiple_of(Self::SWEEP_INTERVAL) {
-            self.retain_used_within(Self::MAX_IDLE_FRAMES);
+            self.retain(|age| age <= Self::MAX_IDLE_FRAMES);
         }
     }
 
     pub fn drop_unused_since_last_frame(&mut self) {
-        self.retain_used_within(1);
+        self.retain(|age| age <= 1);
     }
 
-    fn retain_used_within(&mut self, frames: u32) {
+    pub fn clear(&mut self) {
+        self.retain(|_| false);
+    }
+
+    fn retain(&mut self, keep: impl Fn(u32) -> bool) {
         let frame = self.frame;
         self.values.retain(|value| {
             let Some(value) = value.upgrade() else {
                 return false;
             };
-            if frame.wrapping_sub(value.last_used.get()) <= frames {
+            if keep(frame.wrapping_sub(value.last_used.get())) {
                 return true;
             }
             value.value.take();
