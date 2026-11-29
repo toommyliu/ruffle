@@ -4869,6 +4869,9 @@ pub enum StopOrPlay {
 struct MovieClipShared<'gc> {
     cell: RefCell<MovieClipSharedMut>,
     id: CharacterId,
+    /// Borrows from `swf`, so it's declared first to drop first.
+    #[collect(require_static)]
+    rewinds: RefCell<Vec<(FrameNumber, Rc<Rewind>)>>,
     swf: SwfSlice,
     header_frames: FrameNumber,
     /// Preload progress for the given clip's tag stream.
@@ -4889,10 +4892,6 @@ struct MovieClipShared<'gc> {
 
     // If this movie was loaded from ImportAssets(2), this will be the root MovieClip of the parent movie.
     importer_movie: Option<MovieClip<'gc>>,
-
-    /// What rewinding to each of the last few target frames ends with, most recent first.
-    #[collect(require_static)]
-    rewinds: RefCell<Vec<(FrameNumber, Rc<Rewind>)>>,
 }
 
 /// The state a rewind to one frame reaches by replaying the timeline from its first frame,
