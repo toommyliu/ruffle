@@ -1743,7 +1743,7 @@ impl<'gc> MovieLoader<'gc> {
             return Ok(());
         }
 
-        let domain = if let MovieLoaderVMData::Avm2 {
+        let (domain, shared_domain) = if let MovieLoaderVMData::Avm2 {
             context,
             default_domain,
             ..
@@ -1751,18 +1751,18 @@ impl<'gc> MovieLoader<'gc> {
         {
             use crate::avm2::globals::slots::flash_system_loader_context as loader_context_slots;
 
-            context
+            match context
                 .map(|o| o.get_slot(loader_context_slots::APPLICATION_DOMAIN))
                 .and_then(|v| v.as_object())
                 .and_then(|o| o.as_application_domain())
-                .unwrap_or_else(|| {
-                    let parent_domain = default_domain;
-                    Avm2Domain::movie_domain(uc, parent_domain)
-                })
+            {
+                Some(domain) => (domain, true),
+                None => (Avm2Domain::movie_domain(uc, default_domain), false),
+            }
         } else {
             // This is necessary when the MovieLoaderData is AVM1,
             // but loaded an AVM2 SWF (mixed AVM).
-            uc.avm2.stage_domain()
+            (uc.avm2.stage_domain(), false)
         };
 
         let movie = match sniffed_type {
@@ -1822,6 +1822,9 @@ impl<'gc> MovieLoader<'gc> {
 
         match sniffed_type {
             ContentType::Swf => {
+                if shared_domain && is_reloaded_before_use(movie.url()) {
+                    domain.detach_movie(uc.gc(), &movie);
+                }
                 let library = uc.library.library_for_movie_mut(movie.clone());
 
                 library.set_avm2_domain(domain);
@@ -3035,4 +3038,10 @@ pub fn upload_file<'gc>(
             Ok(())
         })
     })
+}
+
+/// AQW loads an item's file again before it looks up the file's classes, so
+/// the items it loads into a shared domain needn't stay defined there.
+fn is_reloaded_before_use(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| url.path().contains("/gamefiles/items/"))
 }

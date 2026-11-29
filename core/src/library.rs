@@ -1,6 +1,6 @@
 use crate::avm1::{PropertyMap as Avm1PropertyMap, PropertyMap};
 use crate::avm2::object::{LoaderInfoObject, LoaderInfoObjectWeak};
-use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain};
+use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain, DomainPtr};
 use crate::backend::audio::SoundHandle;
 use crate::character::Character;
 
@@ -426,6 +426,28 @@ impl<'gc> MovieLibrary<'gc> {
     pub fn try_avm2_domain(&self) -> Option<Avm2Domain<'gc>> {
         self.avm2_domain
     }
+
+    fn detached_domain(&self) -> Option<Avm2Domain<'gc>> {
+        self.avm2_domain
+            .filter(|domain| domain.is_detached(Arc::as_ptr(&self.swf)))
+    }
+}
+
+fn by_detached_domain<'a, 'gc: 'a>(
+    libraries: impl Iterator<Item = &'a MovieLibrary<'gc>>,
+) -> Vec<(Avm2Domain<'gc>, FnvHashSet<*const SwfMovie>)> {
+    let mut domains: FnvHashMap<*const DomainPtr, (Avm2Domain<'gc>, FnvHashSet<_>)> =
+        FnvHashMap::default();
+    for library in libraries {
+        if let Some(domain) = library.detached_domain() {
+            domains
+                .entry(domain.as_ptr())
+                .or_insert_with(|| (domain, FnvHashSet::default()))
+                .1
+                .insert(Arc::as_ptr(&library.swf));
+        }
+    }
+    domains.into_values().collect()
 }
 
 pub struct MovieLibrarySource<'a, 'gc> {
@@ -560,17 +582,27 @@ impl<'gc> Library<'gc> {
 
     pub fn resurrect_in_use(&self, fc: &Finalization<'gc>) -> bool {
         let class_movies = self.avm2_class_registry.movies_of_live_classes(fc);
+        let newer_copies = self.newer_copies();
         let mut resurrected = false;
+        let mut in_use = Vec::new();
         for (movie, library) in self.movie_libraries.0.iter() {
-            if self.in_use(fc, &movie, library, &class_movies) {
+            if self.in_use(fc, &movie, library, &class_movies, &newer_copies) {
                 resurrected |= library.resurrect(fc);
+                in_use.push(movie);
             }
+        }
+        let libraries = in_use
+            .iter()
+            .filter_map(|movie| self.movie_libraries.get(movie));
+        for (domain, movies) in by_detached_domain(libraries) {
+            resurrected |= domain.resurrect_detached(fc, &movies);
         }
         resurrected
     }
 
     pub fn forget_unused(&mut self, fc: &Finalization<'gc>) {
         let class_movies = self.avm2_class_registry.movies_of_live_classes(fc);
+        let newer_copies = self.newer_copies();
         // Not `retain`: weak_table's skips the entry after each one it
         // removes, and a library left here would keep characters that are
         // about to be freed.
@@ -578,9 +610,17 @@ impl<'gc> Library<'gc> {
             .movie_libraries
             .0
             .iter()
-            .filter(|(movie, library)| !self.in_use(fc, movie, library, &class_movies))
+            .filter(|(movie, library)| {
+                !self.in_use(fc, movie, library, &class_movies, &newer_copies)
+            })
             .map(|(movie, _)| movie)
             .collect();
+        let libraries = unused
+            .iter()
+            .filter_map(|movie| self.movie_libraries.get(movie));
+        for (domain, movies) in by_detached_domain(libraries) {
+            domain.forget_detached(fc, &movies);
+        }
         for movie in unused {
             if let Some(library) = self.movie_libraries.0.remove(&movie) {
                 self.freed_sounds
@@ -602,16 +642,35 @@ impl<'gc> Library<'gc> {
         self.freed_sounds.take()
     }
 
+    fn is_new(&self, library: &MovieLibrary<'gc>) -> bool {
+        library.created_cycle + 2 > self.gc_cycles
+    }
+
+    /// A copy loading into a domain that already defines its names doesn't
+    /// define them, so the older copy has to outlast it.
+    fn newer_copies(&self) -> FnvHashSet<(*const DomainPtr, &str)> {
+        self.movie_libraries
+            .0
+            .values()
+            .filter(|library| self.is_new(library))
+            .filter_map(|library| Some((library.detached_domain()?.as_ptr(), library.swf.url())))
+            .collect()
+    }
+
     fn in_use(
         &self,
         fc: &Finalization<'gc>,
         movie: &Arc<SwfMovie>,
         library: &MovieLibrary<'gc>,
         class_movies: &FnvHashSet<*const SwfMovie>,
+        newer_copies: &FnvHashSet<(*const DomainPtr, &str)>,
     ) -> bool {
-        library.created_cycle + 2 > self.gc_cycles
+        self.is_new(library)
             || library.evidence.iter().any(|e| !e.is_dead(fc))
             || class_movies.contains(&Arc::as_ptr(movie))
+            || library
+                .detached_domain()
+                .is_some_and(|domain| newer_copies.contains(&(domain.as_ptr(), movie.url())))
     }
 
     pub fn library_for_movie(&self, movie: Arc<SwfMovie>) -> Option<&MovieLibrary<'gc>> {

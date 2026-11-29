@@ -141,6 +141,13 @@ impl<'gc, V> PropertyMap<'gc, V> {
         }
     }
 
+    pub fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
+        self.0.retain(|_, bucket| {
+            bucket.retain(|(_, value)| keep(value));
+            !bucket.is_empty()
+        });
+    }
+
     pub fn remove(&mut self, name: QName<'gc>) -> Option<V> {
         let bucket = self.0.get_mut(&name.local_name());
 

@@ -13,9 +13,12 @@ use crate::avm2::value::Value;
 use crate::avm2::{Avm2, Multiname, QName};
 use crate::context::UpdateContext;
 use crate::string::AvmString;
+use crate::tag_utils::SwfMovie;
+use fnv::FnvHashSet;
 use gc_arena::barrier::unlock;
+use gc_arena::collect::Trace;
 use gc_arena::lock::{Lock, OnceLock, RefLock};
-use gc_arena::{Collect, Gc, GcWeak, Mutation};
+use gc_arena::{Collect, Finalization, Gc, GcWeak, Mutation};
 use ruffle_wstr::WStr;
 
 /// Represents a set of scripts and movies that share traits across different
@@ -50,8 +53,6 @@ struct DomainData<'gc> {
     default_domain_memory: OnceLock<ByteArrayObject<'gc>>,
 }
 
-#[derive(Collect)]
-#[collect(no_drop)]
 struct DomainDataMut<'gc> {
     /// A list of all exported definitions and the script that exported them.
     defs: PropertyMap<'gc, Script<'gc>>,
@@ -60,10 +61,60 @@ struct DomainDataMut<'gc> {
     /// to perform early interface resolution.
     classes: PropertyMap<'gc, Class<'gc>>,
 
+    /// Movies whose definitions here don't keep them alive.
+    detached: FnvHashSet<*const SwfMovie>,
+
     /// All children of this domain. This is intended exclusively for
     /// use with `debug_ui`
     #[cfg(feature = "egui")]
     children: Vec<DomainWeak<'gc>>,
+}
+
+impl DomainDataMut<'_> {
+    fn new() -> Self {
+        Self {
+            defs: PropertyMap::new(),
+            classes: PropertyMap::new(),
+            detached: FnvHashSet::default(),
+            #[cfg(feature = "egui")]
+            children: Vec::new(),
+        }
+    }
+}
+
+fn script_of(movies: &FnvHashSet<*const SwfMovie>, script: Script<'_>) -> bool {
+    !movies.is_empty() && movies.contains(&script.translation_unit().movie_ptr())
+}
+
+fn class_of(movies: &FnvHashSet<*const SwfMovie>, class: Class<'_>) -> bool {
+    !movies.is_empty()
+        && class
+            .translation_unit()
+            .is_some_and(|unit| movies.contains(&unit.movie_ptr()))
+}
+
+// SAFETY: The definitions of detached movies aren't traced. Before every
+// sweep, `Library` resurrects them with the library of a movie still in use
+// and removes them with the library of one that isn't.
+unsafe impl<'gc> Collect<'gc> for DomainDataMut<'gc> {
+    fn trace<C: Trace<'gc>>(&self, cc: &mut C) {
+        for (name, namespace, script) in self.defs.iter() {
+            cc.trace(&name);
+            cc.trace(&namespace);
+            if !script_of(&self.detached, *script) {
+                cc.trace(script);
+            }
+        }
+        for (name, namespace, class) in self.classes.iter() {
+            cc.trace(&name);
+            cc.trace(&namespace);
+            if !class_of(&self.detached, *class) {
+                cc.trace(class);
+            }
+        }
+        #[cfg(feature = "egui")]
+        cc.trace(&self.children);
+    }
 }
 
 const MIN_DOMAIN_MEMORY_LENGTH: usize = 1024;
@@ -89,12 +140,7 @@ impl<'gc> Domain<'gc> {
         let this = Self(Gc::new(
             mc,
             DomainData {
-                cell: RefLock::new(DomainDataMut {
-                    defs: PropertyMap::new(),
-                    classes: PropertyMap::new(),
-                    #[cfg(feature = "egui")]
-                    children: Vec::new(),
-                }),
+                cell: RefLock::new(DomainDataMut::new()),
                 parent,
                 domain_memory: Default::default(),
                 default_domain_memory: Default::default(),
@@ -143,12 +189,7 @@ impl<'gc> Domain<'gc> {
         let this = Self(Gc::new(
             context.gc(),
             DomainData {
-                cell: RefLock::new(DomainDataMut {
-                    defs: PropertyMap::new(),
-                    classes: PropertyMap::new(),
-                    #[cfg(feature = "egui")]
-                    children: Vec::new(),
-                }),
+                cell: RefLock::new(DomainDataMut::new()),
                 parent: Some(parent),
                 domain_memory: Lock::new(Some(domain_memory)),
                 default_domain_memory: OnceLock::from(domain_memory),
@@ -350,6 +391,45 @@ impl<'gc> Domain<'gc> {
 
     pub fn defs(&self) -> Ref<'_, PropertyMap<'gc, Script<'gc>>> {
         Ref::map(self.cell(), |this| &this.defs)
+    }
+
+    /// Stops this domain's definitions from `movie` keeping it alive: they
+    /// go when its library does.
+    pub fn detach_movie(self, mc: &Mutation<'gc>, movie: &SwfMovie) {
+        self.cell_mut(mc).detached.insert(movie);
+    }
+
+    pub fn is_detached(self, movie: *const SwfMovie) -> bool {
+        self.cell().detached.contains(&movie)
+    }
+
+    pub fn resurrect_detached(
+        self,
+        fc: &Finalization<'gc>,
+        movies: &FnvHashSet<*const SwfMovie>,
+    ) -> bool {
+        let cell = self.cell();
+        let mut resurrected = false;
+        for (_, _, script) in cell.defs.iter() {
+            if script_of(movies, *script) {
+                resurrected |= crate::finalize::resurrect(fc, script);
+            }
+        }
+        for (_, _, class) in cell.classes.iter() {
+            if class_of(movies, *class) {
+                resurrected |= crate::finalize::resurrect(fc, class);
+            }
+        }
+        resurrected
+    }
+
+    pub fn forget_detached(self, _fc: &Finalization<'gc>, movies: &FnvHashSet<*const SwfMovie>) {
+        // SAFETY: Removing entries only drops pointers, so it needs no write
+        // barrier (which would also send the arena back to marking).
+        let mut cell = unsafe { self.0.cell.as_ref_cell() }.borrow_mut();
+        cell.defs.retain(|script| !script_of(movies, *script));
+        cell.classes.retain(|class| !class_of(movies, *class));
+        cell.detached.retain(|movie| !movies.contains(movie));
     }
 
     pub fn is_default_domain_memory(&self) -> bool {

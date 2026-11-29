@@ -158,6 +158,10 @@ impl<'gc> TranslationUnit<'gc> {
         self.0.movie.clone()
     }
 
+    pub fn movie_ptr(self) -> *const SwfMovie {
+        Arc::as_ptr(&self.0.movie)
+    }
+
     pub fn api_version(self, avm2: &Avm2<'gc>) -> ApiVersion {
         if self.domain().is_playerglobals_domain(avm2) {
             // FIXME: get this from the player version we're emulating
