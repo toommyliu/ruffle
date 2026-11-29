@@ -1,5 +1,5 @@
 use crate::descriptors::Descriptors;
-use crate::surface::ChunkLists;
+use crate::surface::{ChunkLists, DrawBatch};
 use crate::{PosUvVertex, Transforms};
 use std::cell::RefCell;
 use std::mem;
@@ -13,6 +13,7 @@ pub struct DynamicTransforms {
     /// One for each surface being drawn: a blend layer's surface is drawn
     /// while its parent's lists are in use.
     lists: RefCell<Vec<ChunkLists>>,
+    batches: RefCell<Vec<DrawBatch>>,
 }
 
 pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
@@ -54,6 +55,7 @@ impl DynamicTransforms {
             bind_group,
             vertex_buffer,
             lists: RefCell::default(),
+            batches: RefCell::default(),
         }
     }
 
@@ -66,7 +68,16 @@ impl DynamicTransforms {
         self.lists.borrow_mut().push(lists);
     }
 
+    pub fn take_batch(&self) -> DrawBatch {
+        self.batches.borrow_mut().pop().unwrap_or_default()
+    }
+
+    pub fn return_batch(&self, batch: DrawBatch) {
+        self.batches.borrow_mut().push(batch);
+    }
+
     pub fn drop_lists(&self) {
         self.lists.take();
+        self.batches.take();
     }
 }

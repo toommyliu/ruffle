@@ -20,7 +20,7 @@ use target::CommandTarget;
 use tracing::instrument;
 use wgpu_profiler::Scope;
 
-pub use crate::surface::commands::{ChunkLists, LayerRef};
+pub use crate::surface::commands::{ChunkLists, DrawBatch, LayerRef};
 
 use self::commands::ChunkBlendMode;
 

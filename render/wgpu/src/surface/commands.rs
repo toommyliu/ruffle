@@ -891,10 +891,14 @@ const MIN_SPLIT_GAIN: u16 = 8;
 /// what's below, and at the highest of their levels otherwise. Emitting the
 /// draws level by level then renders the same image as drawing them in order.
 #[derive(Default)]
-struct DrawBatch {
+pub struct DrawBatch {
     tiles: Vec<u16>,
     columns: u32,
+    tiles_size: (u32, u32),
+    /// Levels past `used` are empty, kept with their vectors for later batches.
     levels: Vec<BatchLevel>,
+    used: usize,
+    spare_masked: Vec<Vec<MaskedItem>>,
     tile_levels: Vec<u16>,
     /// The highest level and the sum of levels of each tile column, then each tile row, of a draw.
     lines: Vec<(u16, u32)>,
@@ -949,9 +953,7 @@ impl DrawBatch {
             if !reads_below {
                 self.in_order
                     .extend(regions.iter().filter(|region| !region.is_empty()));
-                if self.levels.is_empty() {
-                    self.levels.push(BatchLevel::default());
-                }
+                self.use_levels(1);
                 self.levels[0].items.push(item);
                 return;
             }
@@ -992,9 +994,7 @@ impl DrawBatch {
             }
         }
         let level = usize::from(level);
-        if self.levels.len() <= level {
-            self.levels.resize_with(level + 1, Default::default);
-        }
+        self.use_levels(level + 1);
         let entry = &mut self.levels[level];
         entry
             .copies
@@ -1002,11 +1002,20 @@ impl DrawBatch {
         entry.items.push(item);
     }
 
+    fn use_levels(&mut self, count: usize) {
+        if self.levels.len() < count {
+            self.levels.resize_with(count, Default::default);
+        }
+        self.used = self.used.max(count);
+    }
+
     fn start_tracking(&mut self, width: u32, height: u32) {
-        if self.tiles.is_empty() {
+        if self.tiles_size != (width, height) || self.tiles.is_empty() {
             self.columns = width.div_ceil(BATCH_TILE_SIZE).max(1);
             let rows = height.div_ceil(BATCH_TILE_SIZE).max(1);
-            self.tiles = vec![0; (self.columns * rows) as usize];
+            self.tiles.clear();
+            self.tiles.resize((self.columns * rows) as usize, 0);
+            self.tiles_size = (width, height);
         }
         let columns = self.columns as usize;
         for region in self.in_order.drain(..) {
@@ -1116,10 +1125,7 @@ impl DrawBatch {
             }
         }
 
-        if self.levels.len() <= usize::from(high) {
-            self.levels
-                .resize_with(usize::from(high) + 1, Default::default);
-        }
+        self.use_levels(usize::from(high) + 1);
         let (Some((vertical, cut, before, after)), BatchItem::Draw(draw)) = (best, &item) else {
             let entry = &mut self.levels[usize::from(high)];
             entry.copies.extend(reads_below.then_some(region));
@@ -1170,12 +1176,25 @@ impl DrawBatch {
         }
     }
 
-    fn take_levels(&mut self) -> Vec<BatchLevel> {
+    /// The batch's levels and how many are in use. The levels go back with `return_levels` once
+    /// emptied, so their vectors serve the next batch.
+    fn take_levels(&mut self) -> (Vec<BatchLevel>, usize) {
         if mem::take(&mut self.tracking) {
             self.tiles.fill(0);
         }
         self.in_order.clear();
-        mem::take(&mut self.levels)
+        (mem::take(&mut self.levels), mem::take(&mut self.used))
+    }
+
+    fn return_levels(&mut self, levels: Vec<BatchLevel>) {
+        self.levels = levels;
+    }
+
+    fn masked_block(&mut self) -> MaskedBlock {
+        MaskedBlock {
+            items: self.spare_masked.pop().unwrap_or_default(),
+            ..Default::default()
+        }
     }
 }
 
@@ -1273,7 +1292,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             scissor: None,
             needs_stencil: false,
             num_masks: 0,
-            batch: DrawBatch::default(),
+            batch: dynamic_transforms.take_batch(),
             masked: None,
             atlas_layers: VecDeque::new(),
         }
@@ -1287,27 +1306,30 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         self.finish_masked_block();
         self.flush_batch();
         self.flush_current();
+        self.dynamic_transforms
+            .return_batch(mem::take(&mut self.batch));
         mem::take(&mut self.lists)
     }
 
     fn flush_batch(&mut self) {
-        for level in self.batch.take_levels() {
+        let (mut levels, used) = self.batch.take_levels();
+        for level in &mut levels[..used] {
             if !level.copies.is_empty() {
                 self.flush_current();
                 self.lists.chunks.push(Chunk::CopyParent {
-                    regions: level.copies,
+                    regions: mem::take(&mut level.copies),
                 });
             }
-            for item in level.items {
+            for item in level.items.drain(..) {
                 match item {
                     BatchItem::Draw(draw) => self.push_pending(draw),
                     BatchItem::Blend(chunk) => {
                         self.flush_current();
                         self.lists.chunks.push(chunk);
                     }
-                    BatchItem::Masked(items) => {
+                    BatchItem::Masked(mut items) => {
                         self.needs_stencil = true;
-                        for item in items {
+                        for item in items.drain(..) {
                             match item {
                                 MaskedItem::Draw(draw) => self.push_pending(draw),
                                 MaskedItem::Mask(command) => {
@@ -1326,10 +1348,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                                 }
                             }
                         }
+                        self.batch.spare_masked.push(items);
                     }
                 }
             }
         }
+        self.batch.return_levels(levels);
     }
 
     fn push_pending(&mut self, draw: PendingDraw) {
@@ -1361,7 +1385,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
     fn record_mask(&mut self, command: DrawCommand) {
         self.masked
-            .get_or_insert_with(Default::default)
+            .get_or_insert_with(|| self.batch.masked_block())
             .items
             .push(MaskedItem::Mask(command));
     }
@@ -2287,7 +2311,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn push_mask(&mut self) {
         self.num_masks += 1;
         self.masked
-            .get_or_insert_with(Default::default)
+            .get_or_insert_with(|| self.batch.masked_block())
             .items
             .push(MaskedItem::Mask(DrawCommand::PushMask));
     }
