@@ -15,8 +15,8 @@ use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
 use crate::vminterface::Instantiator;
 use bitflags::bitflags;
-use gc_arena::barrier::{Write, unlock};
-use gc_arena::lock::Lock;
+use gc_arena::barrier::{Unlock, Write, unlock};
+use gc_arena::lock::{Lock, OnceLock};
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
 use ruffle_render::perspective_projection::PerspectiveProjection;
@@ -316,7 +316,8 @@ pub enum RenderMask<'gc> {
 // Ensure this always has the same alignment as its subclasses (needed for `Gc` casts).
 #[repr(align(8))]
 pub struct DisplayObjectBase<'gc> {
-    cell: RefCell<DisplayObjectBaseMut>,
+    rare: OnceLock<Box<RareDisplayObjectFields<'gc>>>,
+    filters: RefCell<Box<[Filter]>>,
     parent: Lock<Option<DisplayObject<'gc>>>,
     place_frame: Cell<u16>,
     depth: Cell<Depth>,
@@ -328,8 +329,6 @@ pub struct DisplayObjectBase<'gc> {
     // (Split into several fields for easier access)
     matrix: Cell<Matrix>,
     color_transform: Cell<ColorTransform>,
-    perspective_projection: Cell<Option<PerspectiveProjection>>,
-    tz: Cell<f64>,
 
     // Cached transform properties `_xscale`, `_yscale`, `_rotation`.
     // These are expensive to calculate, so they will be calculated and cached
@@ -339,70 +338,44 @@ pub struct DisplayObjectBase<'gc> {
     scale_y: Cell<Percent>,
     skew: Cell<f64>,
 
-    /// The sound transform of sounds playing via this display object.
-    sound_transform: Cell<SoundTransform>,
-
-    /// The display object that we are being masked by.
-    masker: Lock<Option<DisplayObject<'gc>>>,
-
-    /// The display object we are currently masking.
-    maskee: Lock<Option<DisplayObject<'gc>>>,
-
-    meta_data: Lock<Option<Avm2Object<'gc>>>,
-
     /// The blend mode used when rendering this display object.
     /// Values other than the default `BlendMode::Normal` implicitly cause cache-as-bitmap behavior.
     blend_mode: Cell<ExtendedBlendMode>,
 
-    #[collect(require_static)]
-
-    /// The opaque background color of this display object.
-    /// The bounding box of the display object will be filled with the given color. This also
-    /// triggers cache-as-bitmap behavior. Only solid backgrounds are supported; the alpha channel
-    /// is ignored.
-    opaque_background: Cell<Option<Color>>,
-
     /// Bit flags for various display object properties.
     flags: Cell<DisplayObjectFlags>,
-
-    /// The 'internal' scroll rect used for rendering and methods like 'localToGlobal'.
-    /// This is updated from 'pre_render'
-    scroll_rect: Cell<Option<Rectangle<Twips>>>,
-
-    /// The 'next' scroll rect, which we will copy to 'scroll_rect' from 'pre_render'.
-    /// This is used by the ActionScript 'DisplayObject.scrollRect' getter, which sees
-    /// changes immediately (without needing wait for a render)
-    next_scroll_rect: Cell<Rectangle<Twips>>,
-
-    /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
-    scaling_grid: Cell<Rectangle<Twips>>,
 
     global_matrix: Cell<(u32, Matrix)>,
 
     interpolation: Cell<(u64, Matrix, Matrix)>,
 }
 
-const NOT_INTERPOLATED: (u64, Matrix, Matrix) = (u64::MAX, Matrix::IDENTITY, Matrix::IDENTITY);
-
-#[derive(Clone)]
-struct DisplayObjectBaseMut {
-    filters: Box<[Filter]>,
-
-    blend_shader: Option<PixelBenderShaderHandle>,
-
-    /// If this Display Object should cacheAsBitmap - and if so, the cache itself.
-    /// None means not cached, Some means cached.
-    cache: Option<BitmapCache>,
+#[derive(Clone, Collect, Default)]
+#[collect(no_drop)]
+struct RareDisplayObjectFields<'gc> {
+    perspective_projection: Cell<Option<PerspectiveProjection>>,
+    tz: Cell<f64>,
+    sound_transform: Cell<SoundTransform>,
+    masker: Lock<Option<DisplayObject<'gc>>>,
+    maskee: Lock<Option<DisplayObject<'gc>>>,
+    meta_data: Lock<Option<Avm2Object<'gc>>>,
+    opaque_background: Cell<Option<Color>>,
+    blend_shader: RefCell<Option<PixelBenderShaderHandle>>,
+    cache: RefCell<Option<BitmapCache>>,
+    // ActionScript sees scrollRect writes immediately. Rendering and coordinate
+    // conversions use the previous rectangle until pre_render.
+    next_scroll_rect: Cell<Rectangle<Twips>>,
+    scroll_rect: Cell<Option<Rectangle<Twips>>>,
+    scaling_grid: Cell<Rectangle<Twips>>,
 }
+
+const NOT_INTERPOLATED: (u64, Matrix, Matrix) = (u64::MAX, Matrix::IDENTITY, Matrix::IDENTITY);
 
 impl Default for DisplayObjectBase<'_> {
     fn default() -> Self {
         Self {
-            cell: RefCell::new(DisplayObjectBaseMut {
-                filters: Default::default(),
-                blend_shader: None,
-                cache: None,
-            }),
+            rare: OnceLock::new(),
+            filters: Default::default(),
             parent: Default::default(),
             place_frame: Default::default(),
             depth: Default::default(),
@@ -411,26 +384,16 @@ impl Default for DisplayObjectBase<'_> {
             clip_depth: Default::default(),
             matrix: Default::default(),
             color_transform: Default::default(),
-            perspective_projection: Default::default(),
-            tz: Cell::new(0.0),
             rotation: Cell::new(Degrees::from_radians(0.0)),
             scale_x: Cell::new(Percent::from_unit(1.0)),
             scale_y: Cell::new(Percent::from_unit(1.0)),
             skew: Cell::new(0.0),
-            masker: Lock::new(None),
-            maskee: Lock::new(None),
-            meta_data: Lock::new(None),
-            sound_transform: Default::default(),
             blend_mode: Default::default(),
-            opaque_background: Default::default(),
             flags: Cell::new(
                 DisplayObjectFlags::VISIBLE
                     .union(DisplayObjectFlags::FRAME_WORK)
                     .union(DisplayObjectFlags::ENTER_FRAME_WORK),
             ),
-            scroll_rect: Cell::new(None),
-            next_scroll_rect: Default::default(),
-            scaling_grid: Default::default(),
             global_matrix: Cell::new((0, Matrix::IDENTITY)),
             interpolation: Cell::new(NOT_INTERPOLATED),
         }
@@ -481,6 +444,20 @@ fn set_global_matrix_cache(enabled: bool) -> bool {
 }
 
 impl<'gc> DisplayObjectBase<'gc> {
+    fn rare_fields(&self) -> Option<&RareDisplayObjectFields<'gc>> {
+        self.rare.get().map(Box::as_ref)
+    }
+
+    fn init_rare_fields(&self) -> &RareDisplayObjectFields<'gc> {
+        // SAFETY: The default fields contain no GC pointers.
+        unsafe { self.rare.unlock_unchecked() }.get_or_init(Box::default)
+    }
+
+    fn write_rare_fields(this: &Write<Self>) -> &Write<RareDisplayObjectFields<'gc>> {
+        // SAFETY: The box belongs exclusively to the base covered by this write barrier.
+        unsafe { Write::assume(this.init_rare_fields()) }
+    }
+
     fn contains_flag(&self, flag: DisplayObjectFlags) -> bool {
         self.flags.get().contains(flag)
     }
@@ -521,8 +498,8 @@ impl<'gc> DisplayObjectBase<'gc> {
                 Matrix::IDENTITY
             },
             color_transform: self.color_transform.get(),
-            perspective_projection: self.perspective_projection.get(),
-            tz: self.tz.get(),
+            perspective_projection: self.perspective_projection(),
+            tz: self.z(),
         }
     }
 
@@ -560,14 +537,21 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     pub fn perspective_projection(&self) -> Option<PerspectiveProjection> {
-        self.perspective_projection.get()
+        self.rare_fields()
+            .and_then(|fields| fields.perspective_projection.get())
     }
 
     pub fn set_perspective_projection(
         &self,
         perspective_projection: Option<PerspectiveProjection>,
     ) -> bool {
-        let old = self.perspective_projection.replace(perspective_projection);
+        if perspective_projection.is_none() && self.rare_fields().is_none() {
+            return false;
+        }
+        let old = self
+            .init_rare_fields()
+            .perspective_projection
+            .replace(perspective_projection);
         perspective_projection != old
     }
 
@@ -598,13 +582,13 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn z(&self) -> f64 {
-        self.tz.get()
+        self.rare_fields().map_or(0.0, |fields| fields.tz.get())
     }
 
     fn set_z(&self, tz: f64) -> bool {
-        let changed = self.tz.get() != tz;
+        let changed = self.z() != tz;
         self.set_transformed_by_script(true);
-        self.tz.set(tz);
+        self.init_rare_fields().tz.set(tz);
         changed
     }
 
@@ -765,14 +749,12 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn filters(&self) -> Ref<'_, [Filter]> {
-        Ref::map(self.cell.borrow(), |c| &*c.filters)
+        Ref::map(self.filters.borrow(), |filters| &**filters)
     }
 
     fn set_filters(&self, filters: Box<[Filter]>) -> bool {
-        let mut write = self.cell.borrow_mut();
-        let changed = filters != write.filters;
-        write.filters = filters;
-        drop(write);
+        let changed = filters != *self.filters.borrow();
+        self.filters.replace(filters);
         if changed {
             self.recheck_cache_as_bitmap();
         }
@@ -849,11 +831,13 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     pub fn sound_transform(&self) -> SoundTransform {
-        self.sound_transform.get()
+        self.rare_fields()
+            .map(|fields| fields.sound_transform.get())
+            .unwrap_or_default()
     }
 
     pub fn set_sound_transform(&self, sound_transform: SoundTransform) {
-        self.sound_transform.set(sound_transform);
+        self.init_rare_fields().sound_transform.set(sound_transform);
     }
 
     fn visible(&self) -> bool {
@@ -875,17 +859,18 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn blend_shader(&self) -> Option<PixelBenderShaderHandle> {
-        self.cell.borrow().blend_shader.clone()
+        self.rare_fields()?.blend_shader.borrow().clone()
     }
 
     fn set_blend_shader(&self, value: Option<PixelBenderShaderHandle>) {
-        self.cell.borrow_mut().blend_shader = value;
+        *self.init_rare_fields().blend_shader.borrow_mut() = value;
     }
 
     /// The opaque background color of this display object.
     /// The bounding box of the display object will be filled with this color.
     fn opaque_background(&self) -> Option<Color> {
-        self.opaque_background.get()
+        self.rare_fields()
+            .and_then(|fields| fields.opaque_background.get())
     }
 
     /// The opaque background color of this display object.
@@ -897,9 +882,11 @@ impl<'gc> DisplayObjectBase<'gc> {
             color.a = 255;
             color
         });
-        let changed = self.opaque_background.get() != value;
-        self.opaque_background.set(value);
-        changed
+        if self.opaque_background() == value {
+            return false;
+        }
+        self.init_rare_fields().opaque_background.set(value);
+        true
     }
 
     fn is_root(&self) -> bool {
@@ -959,8 +946,8 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.recheck_cache_as_bitmap();
     }
 
-    fn bitmap_cache_mut(&self) -> RefMut<'_, Option<BitmapCache>> {
-        RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
+    fn bitmap_cache_mut(&self) -> Option<RefMut<'_, BitmapCache>> {
+        RefMut::filter_map(self.rare_fields()?.cache.borrow_mut(), Option::as_mut).ok()
     }
 
     /// Invalidates a cached bitmap, if it exists.
@@ -972,7 +959,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         if self.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED) {
             return false;
         }
-        if let Some(cache) = &mut *self.bitmap_cache_mut() {
+        if let Some(mut cache) = self.bitmap_cache_mut() {
             cache.make_dirty();
         }
         self.set_flag(DisplayObjectFlags::CACHE_INVALIDATED, true);
@@ -984,12 +971,13 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn recheck_cache_as_bitmap(&self) {
-        let mut write = self.cell.borrow_mut();
-        let should_cache = self.is_bitmap_cached_preference() || !write.filters.is_empty();
-        if should_cache {
-            write.cache.get_or_insert_default();
-        } else {
-            write.cache = None;
+        if self.is_bitmap_cached_preference() || !self.filters.borrow().is_empty() {
+            self.init_rare_fields()
+                .cache
+                .borrow_mut()
+                .get_or_insert_default();
+        } else if let Some(fields) = self.rare_fields() {
+            fields.cache.replace(None);
         }
     }
 
@@ -1018,27 +1006,30 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn masker(&self) -> Option<DisplayObject<'gc>> {
-        self.masker.get()
+        self.rare_fields().and_then(|fields| fields.masker.get())
     }
 
     fn set_masker(this: &Write<Self>, node: Option<DisplayObject<'gc>>) {
-        unlock!(this, Self, masker).set(node);
+        let fields = Self::write_rare_fields(this);
+        unlock!(fields, RareDisplayObjectFields, masker).set(node);
     }
 
     fn maskee(&self) -> Option<DisplayObject<'gc>> {
-        self.maskee.get()
+        self.rare_fields().and_then(|fields| fields.maskee.get())
     }
 
     fn set_maskee(this: &Write<Self>, node: Option<DisplayObject<'gc>>) {
-        unlock!(this, Self, maskee).set(node);
+        let fields = Self::write_rare_fields(this);
+        unlock!(fields, RareDisplayObjectFields, maskee).set(node);
     }
 
     fn meta_data(&self) -> Option<Avm2Object<'gc>> {
-        self.meta_data.get()
+        self.rare_fields().and_then(|fields| fields.meta_data.get())
     }
 
     fn set_meta_data(this: &Write<Self>, value: Avm2Object<'gc>) {
-        unlock!(this, Self, meta_data).set(Some(value));
+        let fields = Self::write_rare_fields(this);
+        unlock!(fields, RareDisplayObjectFields, meta_data).set(Some(value));
     }
 
     pub fn has_matrix3d_stub(&self) -> bool {
@@ -1228,28 +1219,26 @@ pub fn render_base<'gc>(
             let actual_width = filter_rect.width() as u32;
             let actual_height = filter_rect.height() as u32;
             let bitmap = match context.bitmap_cache {
-                BitmapCacheMode::Stage => {
-                    this.base().bitmap_cache_mut().as_mut().and_then(|cache| {
-                        let dirty = cache.is_dirty(&base_transform.matrix, width, height);
-                        if dirty {
-                            cache.update(
-                                context.gc_context,
-                                context.renderer,
-                                base_transform.matrix,
-                                width,
-                                height,
-                                actual_width,
-                                actual_height,
-                                draw_offset,
-                                this.swf_version(),
-                                exact_size,
-                            );
-                        }
-                        cache
-                            .bitmap(context.library.cache_textures_mut())
-                            .map(|bitmap| (bitmap, dirty))
-                    })
-                }
+                BitmapCacheMode::Stage => this.base().bitmap_cache_mut().and_then(|mut cache| {
+                    let dirty = cache.is_dirty(&base_transform.matrix, width, height);
+                    if dirty {
+                        cache.update(
+                            context.gc_context,
+                            context.renderer,
+                            base_transform.matrix,
+                            width,
+                            height,
+                            actual_width,
+                            actual_height,
+                            draw_offset,
+                            this.swf_version(),
+                            exact_size,
+                        );
+                    }
+                    cache
+                        .bitmap(context.library.cache_textures_mut())
+                        .map(|bitmap| (bitmap, dirty))
+                }),
                 BitmapCacheMode::Draw => NonZero::new(actual_width)
                     .zip(NonZero::new(actual_height))
                     .filter(|_| context.renderer.is_offscreen_supported())
@@ -1285,7 +1274,7 @@ pub fn render_base<'gc>(
             })
         } else {
             if context.bitmap_cache == BitmapCacheMode::Stage
-                && let Some(cache) = &mut *this.base().bitmap_cache_mut()
+                && let Some(mut cache) = this.base().bitmap_cache_mut()
             {
                 if !cache.warned_for_oversize {
                     tracing::warn!(
@@ -2387,17 +2376,25 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn scroll_rect(self) -> Option<Rectangle<Twips>> {
-        self.base().scroll_rect.get()
+        self.base()
+            .rare_fields()
+            .and_then(|fields| fields.scroll_rect.get())
     }
 
     #[no_dynamic]
     fn next_scroll_rect(self) -> Rectangle<Twips> {
-        self.base().next_scroll_rect.get()
+        self.base()
+            .rare_fields()
+            .map(|fields| fields.next_scroll_rect.get())
+            .unwrap_or_default()
     }
 
     #[no_dynamic]
     fn set_next_scroll_rect(self, rectangle: Rectangle<Twips>) {
-        self.base().next_scroll_rect.set(rectangle);
+        self.base()
+            .init_rare_fields()
+            .next_scroll_rect
+            .set(rectangle);
 
         // Scroll rect is natively handled by cacheAsBitmap - don't invalidate self, only parents
         if let Some(parent) = self.parent() {
@@ -2407,12 +2404,17 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn scaling_grid(self) -> Rectangle<Twips> {
-        self.base().scaling_grid.get()
+        self.base()
+            .rare_fields()
+            .map(|fields| fields.scaling_grid.get())
+            .unwrap_or_default()
     }
 
     #[no_dynamic]
     fn set_scaling_grid(self, rect: Rectangle<Twips>) {
-        self.base().scaling_grid.set(rect);
+        if rect != self.scaling_grid() {
+            self.base().init_rare_fields().scaling_grid.set(rect);
+        }
         self.invalidate_cached_bitmap();
     }
 
@@ -2640,7 +2642,9 @@ pub trait TDisplayObject<'gc>:
     /// Whether this display object is using a bitmap cache, whether by preference or necessity.
     #[no_dynamic]
     fn is_bitmap_cached(self) -> bool {
-        self.base().cell.borrow().cache.is_some()
+        self.base()
+            .rare_fields()
+            .is_some_and(|fields| fields.cache.borrow().is_some())
     }
 
     /// Explicitly sets the preference of this display object to be cached into a bitmap rendering.
@@ -2953,8 +2957,12 @@ pub trait TDisplayObject<'gc>:
     fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
         let this = self.base();
         this.clear_invalidate_flag();
-        this.scroll_rect
-            .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
+        if this.has_scroll_rect() {
+            let fields = this.init_rare_fields();
+            fields.scroll_rect.set(Some(fields.next_scroll_rect.get()));
+        } else if let Some(fields) = this.rare_fields() {
+            fields.scroll_rect.set(None);
+        }
     }
 
     fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
@@ -3941,12 +3949,15 @@ mod interpolation_tests {
             let clip = MovieClip::new(update.root_swf.clone(), update.gc());
             clip.set_x(px(20));
             clip.set_y(px(30));
-            clip.base().scroll_rect.set(Some(Rectangle {
-                x_min: px(20),
-                y_min: px(70),
-                x_max: px(120),
-                y_max: px(120),
-            }));
+            clip.base()
+                .init_rare_fields()
+                .scroll_rect
+                .set(Some(Rectangle {
+                    x_min: px(20),
+                    y_min: px(70),
+                    x_max: px(120),
+                    y_max: px(120),
+                }));
             let shown = Rectangle {
                 x_min: px(20),
                 y_min: px(30),

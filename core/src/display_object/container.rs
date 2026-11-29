@@ -29,7 +29,7 @@ pub fn dispatch_removed_from_stage_event<'gc>(
     child: DisplayObject<'gc>,
     context: &mut UpdateContext<'gc>,
 ) {
-    if let Some(cache) = &*child.base().bitmap_cache_mut() {
+    if let Some(cache) = child.base().bitmap_cache_mut() {
         context.library.cache_textures_mut().release(&cache.texture);
     }
     if let Some(object) = child.object2() {
