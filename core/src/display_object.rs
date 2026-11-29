@@ -62,7 +62,9 @@ pub use graphic::{Graphic, GraphicDefinition};
 pub use interactive::{Avm2MousePick, InteractiveObject, TInteractiveObject};
 pub use loader_display::LoaderDisplay;
 pub use morph_shape::MorphShape;
-pub use movie_clip::{GotoInfo, MovieClip, MovieClipHandle, MovieClipWeak, Scene, StopOrPlay};
+pub use movie_clip::{
+    GotoInfo, MovieClip, MovieClipDefinition, MovieClipHandle, MovieClipWeak, Scene, StopOrPlay,
+};
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
 use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
 use ruffle_render::blend::ExtendedBlendMode;

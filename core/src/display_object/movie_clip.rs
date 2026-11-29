@@ -137,6 +137,102 @@ impl fmt::Debug for MovieClip<'_> {
     }
 }
 
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+pub struct MovieClipDefinition<'gc>(Gc<'gc, RefLock<MovieClipTemplate<'gc>>>);
+
+#[derive(Collect)]
+#[collect(no_drop)]
+enum MovieClipTemplate<'gc> {
+    Sprite {
+        shared: Gc<'gc, MovieClipShared<'gc>>,
+        container: ChildContainer<'gc>,
+        #[collect(require_static)]
+        scaling_grid: Option<Rectangle<Twips>>,
+    },
+    Clip(MovieClip<'gc>),
+}
+
+impl fmt::Debug for MovieClipDefinition<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MovieClipDefinition")
+            .field(&Gc::as_ptr(self.0))
+            .finish()
+    }
+}
+
+impl<'gc> MovieClipDefinition<'gc> {
+    fn new(mc: &Mutation<'gc>, template: MovieClipTemplate<'gc>) -> Self {
+        Self(Gc::new(mc, RefLock::new(template)))
+    }
+
+    fn shared(self) -> Gc<'gc, MovieClipShared<'gc>> {
+        match *self.0.borrow() {
+            MovieClipTemplate::Sprite { shared, .. } => shared,
+            MovieClipTemplate::Clip(clip) => clip.0.shared.get(),
+        }
+    }
+
+    pub(crate) fn library_evidence(self) -> [Gc<'gc, ()>; 2] {
+        match *self.0.borrow() {
+            MovieClipTemplate::Sprite { shared, .. } => [Gc::erase(self.0), Gc::erase(shared)],
+            MovieClipTemplate::Clip(clip) => clip.library_evidence(),
+        }
+    }
+
+    pub fn instantiate(self, mc: &Mutation<'gc>) -> MovieClip<'gc> {
+        match &*self.0.borrow() {
+            MovieClipTemplate::Sprite {
+                shared,
+                container,
+                scaling_grid,
+            } => {
+                let data = MovieClipData::with_container(*shared, container.clone());
+                data.flags.set(MovieClipFlags::PLAYING);
+                let clip = MovieClip(Gc::new(mc, data));
+                if let Some(rect) = scaling_grid {
+                    clip.set_scaling_grid(*rect);
+                }
+                clip
+            }
+            MovieClipTemplate::Clip(clip) => clip.instantiate(mc),
+        }
+    }
+
+    fn set_scaling_grid(self, mc: &Mutation<'gc>, rect: Rectangle<Twips>) {
+        match &mut *self.0.borrow_mut(mc) {
+            MovieClipTemplate::Sprite { scaling_grid, .. } => *scaling_grid = Some(rect),
+            MovieClipTemplate::Clip(clip) => clip.set_scaling_grid(rect),
+        }
+    }
+
+    fn template_clip(self) -> Option<MovieClip<'gc>> {
+        match *self.0.borrow() {
+            MovieClipTemplate::Sprite { .. } => None,
+            MovieClipTemplate::Clip(clip) => Some(clip),
+        }
+    }
+
+    fn preload(self, context: &mut UpdateContext<'gc>, chunk_limit: &mut ExecutionLimit) -> bool {
+        if let Some(clip) = self.template_clip() {
+            return clip.preload(context, chunk_limit);
+        }
+        self.shared().preload(context, chunk_limit, |context| {
+            if let Some(clip) = self.template_clip() {
+                return clip;
+            }
+            // Nested init actions and imports can expose and mutate the template.
+            let clip = self.instantiate(context.gc());
+            *self.0.borrow_mut(context.gc()) = MovieClipTemplate::Clip(clip);
+            context
+                .library
+                .library_for_movie_mut(clip.movie())
+                .add_evidence(Gc::erase(clip.0));
+            clip
+        })
+    }
+}
+
 #[derive(Clone, Debug, Collect, Copy)]
 #[collect(no_drop)]
 pub struct MovieClipWeak<'gc>(GcWeak<'gc, MovieClipData<'gc>>);
@@ -252,15 +348,22 @@ struct MovieClipDataMut<'gc> {
 
 impl<'gc> MovieClipData<'gc> {
     fn new(shared: MovieClipShared<'gc>, mc: &Mutation<'gc>) -> Self {
-        let movie = shared.movie();
+        let container = ChildContainer::new(&shared.swf.movie);
+        Self::with_container(Gc::new(mc, shared), container)
+    }
+
+    fn with_container(
+        shared: Gc<'gc, MovieClipShared<'gc>>,
+        container: ChildContainer<'gc>,
+    ) -> Self {
         Self {
             base: Default::default(),
             cell: RefLock::new(MovieClipDataMut {
-                container: ChildContainer::new(&movie),
+                container,
                 frame_scripts: Vec::new(),
                 avm1_text_field_bindings: Vec::new(),
             }),
-            shared: Lock::new(Gc::new(mc, shared)),
+            shared: Lock::new(shared),
             tag_stream_pos: Cell::new(0),
             current_frame: Cell::new(0),
             audio_stream: Cell::new(None),
@@ -313,19 +416,6 @@ impl<'gc> MovieClip<'gc> {
         *shared.avm2_class.get_mut() = Some(class);
         let mut data = MovieClipData::new(shared, mc);
         data.object2 = Lock::new(Some(this));
-        MovieClip(Gc::new(mc, data))
-    }
-
-    /// Constructs a non-root movie
-    pub fn new_with_data(
-        mc: &Mutation<'gc>,
-        id: CharacterId,
-        swf: SwfSlice,
-        num_frames: u16,
-    ) -> Self {
-        let shared = MovieClipShared::with_data(id, swf, num_frames, None, None);
-        let data = MovieClipData::new(shared, mc);
-        data.flags.set(MovieClipFlags::PLAYING);
         MovieClip(Gc::new(mc, data))
     }
 
@@ -536,147 +626,11 @@ impl<'gc> MovieClip<'gc> {
         context: &mut UpdateContext<'gc>,
         chunk_limit: &mut ExecutionLimit,
     ) -> bool {
-        let shared = Gc::as_ref(self.0.shared.get());
-        let (swf, progress) = (&shared.swf, &shared.preload_progress);
-
-        let movie_library = context.library.library_for_movie_mut(swf.movie.clone());
+        let library = context.library.library_for_movie_mut(self.movie());
         for object in self.library_evidence() {
-            movie_library.add_evidence(object);
+            library.add_evidence(object);
         }
-
-        if progress.awaiting_import.get() {
-            // No matter how much of this movie we have loaded, we must not continue preloading
-            // until the import is finished.
-            return false;
-        }
-
-        if progress.next_preload_chunk.get() >= swf.len() as u64 {
-            return true;
-        }
-
-        let reader = &mut swf.read_from(progress.next_preload_chunk.get());
-
-        let mut sub_preload_done = true;
-        if let Some(symbol) = progress.cur_preload_symbol.take() {
-            match context
-                .library
-                .library_for_movie_mut(swf.movie.clone())
-                .character_by_id(symbol)
-            {
-                Some(Character::MovieClip(mc)) => {
-                    sub_preload_done = mc.preload(context, chunk_limit);
-                    if !sub_preload_done {
-                        progress.cur_preload_symbol.set(Some(symbol));
-                    }
-                }
-                Some(unk) => {
-                    tracing::error!("Symbol {symbol} changed to unexpected type {unk:?}");
-                }
-                None => {
-                    tracing::error!("Symbol {symbol} disappeared during preloading");
-                }
-            }
-        }
-
-        let tag_callback = |reader: &mut SwfStream<'_>, tag_code| {
-            let tag_len = reader.get_ref().len();
-            match tag_code {
-                TagCode::CsmTextSettings => shared.csm_text_settings(context, reader),
-                TagCode::DefineBits => shared.define_bits(context, reader),
-                TagCode::DefineBitsJpeg2 => shared.define_bits_jpeg_2(context, reader),
-                TagCode::DefineBitsJpeg3 => shared.define_bits_jpeg_3_or_4(context, reader, 3),
-                TagCode::DefineBitsJpeg4 => shared.define_bits_jpeg_3_or_4(context, reader, 4),
-                TagCode::DefineBitsLossless => shared.define_bits_lossless(context, reader, 1),
-                TagCode::DefineBitsLossless2 => shared.define_bits_lossless(context, reader, 2),
-                TagCode::DefineButton => shared.define_button_1(context, reader),
-                TagCode::DefineButton2 => shared.define_button_2(context, reader),
-                TagCode::DefineButtonCxform => shared.define_button_cxform(context, reader),
-                TagCode::DefineButtonSound => shared.define_button_sound(context, reader),
-                TagCode::DefineEditText => shared.define_edit_text(context, reader),
-                TagCode::DefineFont => shared.define_font_1(context, reader),
-                TagCode::DefineFont2 => shared.define_font_2(context, reader),
-                TagCode::DefineFont3 => shared.define_font_3(context, reader),
-                TagCode::DefineFont4 => shared.define_font_4(context, reader),
-                TagCode::DefineFontInfo => shared.define_font_info(context, reader, 1),
-                TagCode::DefineFontInfo2 => shared.define_font_info(context, reader, 2),
-                TagCode::DefineMorphShape => shared.define_morph_shape(context, reader, 1),
-                TagCode::DefineMorphShape2 => shared.define_morph_shape(context, reader, 2),
-                TagCode::DefineScalingGrid => shared.define_scaling_grid(context, reader),
-                TagCode::DefineShape => shared.define_shape(context, reader, 1),
-                TagCode::DefineShape2 => shared.define_shape(context, reader, 2),
-                TagCode::DefineShape3 => shared.define_shape(context, reader, 3),
-                TagCode::DefineShape4 => shared.define_shape(context, reader, 4),
-                TagCode::DefineSound => shared.define_sound(context, reader),
-                TagCode::DefineVideoStream => shared.define_video_stream(context, reader),
-                TagCode::DefineSprite => {
-                    return shared.define_sprite(context, reader, chunk_limit);
-                }
-                TagCode::DefineText => shared.define_text(context, reader, 1),
-                TagCode::DefineText2 => shared.define_text(context, reader, 2),
-                TagCode::DoInitAction => self.do_init_action(context, reader),
-                TagCode::DefineSceneAndFrameLabelData => shared.scene_and_frame_labels(reader),
-                TagCode::ExportAssets => shared.export_assets(context, reader),
-                TagCode::FrameLabel => shared.frame_label(reader),
-                TagCode::JpegTables => shared.jpeg_tables(context, reader),
-                TagCode::ShowFrame => shared.show_frame(reader),
-                TagCode::ScriptLimits => shared.script_limits(reader, context.avm1),
-                TagCode::SoundStreamHead => shared.sound_stream_head(reader, 1),
-                TagCode::SoundStreamHead2 => shared.sound_stream_head(reader, 2),
-                TagCode::VideoFrame => shared.preload_video_frame(context, reader),
-                TagCode::DefineBinaryData => shared.define_binary_data(context, reader),
-                TagCode::ImportAssets => {
-                    self.import_assets(context, reader, chunk_limit, 1)?;
-                    return Ok(ControlFlow::Exit);
-                }
-                TagCode::ImportAssets2 => {
-                    self.import_assets(context, reader, chunk_limit, 2)?;
-                    return Ok(ControlFlow::Exit);
-                }
-                TagCode::DoAbc | TagCode::DoAbc2 => shared.preload_bytecode_tag(tag_code, reader),
-                TagCode::SymbolClass => shared.preload_symbol_class(reader),
-                TagCode::End => {
-                    progress.has_end_tag.set(true);
-                    return Ok(ControlFlow::Exit);
-                }
-                _ => Ok(()),
-            }?;
-
-            // Each preloaded byte is treated as an operation.
-            if chunk_limit.did_ops_breach_limit(context, tag_len) {
-                return Ok(ControlFlow::Exit);
-            }
-
-            Ok(ControlFlow::Continue)
-        };
-
-        let result = if sub_preload_done {
-            tag_utils::decode_tags(reader, tag_callback)
-        } else {
-            Ok(true)
-        };
-        let is_finished = !progress.awaiting_import.get()
-            && (progress.has_end_tag.get()
-                || result.is_err()
-                || !result.unwrap_or_default()
-                || reader.get_ref().is_empty());
-
-        shared.import_exports_of_importer(context);
-
-        if is_finished {
-            if progress.cur_preload_frame.get() == 1 {
-                // If this clip did not have any show frame tags,
-                // treat the end-of-clip as a ShowFrame
-                shared.show_frame(reader).unwrap();
-            }
-            // Flag the movie as fully preloaded when we hit the end of the tag stream.
-            progress.next_preload_chunk.set(u64::MAX);
-        } else {
-            let next_chunk =
-                (reader.get_ref().as_ptr() as u64).saturating_sub(swf.data().as_ptr() as u64);
-            progress.next_preload_chunk.set(next_chunk);
-        }
-
-        is_finished
+        self.0.shared.get().preload(context, chunk_limit, |_| self)
     }
 
     pub fn finish_importing(self) {
@@ -814,7 +768,6 @@ impl<'gc> MovieClip<'gc> {
         self,
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'_>,
-        _chunk_limit: &mut ExecutionLimit,
         version: u8,
     ) -> Result<(), Error> {
         let (url, exported_assets) = match version {
@@ -3638,6 +3591,149 @@ impl<'gc> MovieClipData<'gc> {
 
 // Preloading of definition tags
 impl<'gc, 'a> MovieClipShared<'gc> {
+    fn preload(
+        &self,
+        context: &mut UpdateContext<'gc>,
+        chunk_limit: &mut ExecutionLimit,
+        target: impl Fn(&mut UpdateContext<'gc>) -> MovieClip<'gc>,
+    ) -> bool {
+        let (swf, progress) = (&self.swf, &self.preload_progress);
+
+        if progress.awaiting_import.get() {
+            // No matter how much of this movie we have loaded, we must not continue preloading
+            // until the import is finished.
+            return false;
+        }
+
+        if progress.next_preload_chunk.get() >= swf.len() as u64 {
+            return true;
+        }
+
+        let reader = &mut swf.read_from(progress.next_preload_chunk.get());
+
+        let mut sub_preload_done = true;
+        if let Some(symbol) = progress.cur_preload_symbol.take() {
+            match context
+                .library
+                .library_for_movie_mut(swf.movie.clone())
+                .character_by_id(symbol)
+            {
+                Some(Character::MovieClip(mc)) => {
+                    sub_preload_done = mc.preload(context, chunk_limit);
+                    if !sub_preload_done {
+                        progress.cur_preload_symbol.set(Some(symbol));
+                    }
+                }
+                Some(unk) => {
+                    tracing::error!("Symbol {symbol} changed to unexpected type {unk:?}");
+                }
+                None => {
+                    tracing::error!("Symbol {symbol} disappeared during preloading");
+                }
+            }
+        }
+
+        let tag_callback = |reader: &mut SwfStream<'_>, tag_code| {
+            let tag_len = reader.get_ref().len();
+            match tag_code {
+                TagCode::CsmTextSettings => self.csm_text_settings(context, reader),
+                TagCode::DefineBits => self.define_bits(context, reader),
+                TagCode::DefineBitsJpeg2 => self.define_bits_jpeg_2(context, reader),
+                TagCode::DefineBitsJpeg3 => self.define_bits_jpeg_3_or_4(context, reader, 3),
+                TagCode::DefineBitsJpeg4 => self.define_bits_jpeg_3_or_4(context, reader, 4),
+                TagCode::DefineBitsLossless => self.define_bits_lossless(context, reader, 1),
+                TagCode::DefineBitsLossless2 => self.define_bits_lossless(context, reader, 2),
+                TagCode::DefineButton => self.define_button_1(context, reader),
+                TagCode::DefineButton2 => self.define_button_2(context, reader),
+                TagCode::DefineButtonCxform => self.define_button_cxform(context, reader),
+                TagCode::DefineButtonSound => self.define_button_sound(context, reader),
+                TagCode::DefineEditText => self.define_edit_text(context, reader),
+                TagCode::DefineFont => self.define_font_1(context, reader),
+                TagCode::DefineFont2 => self.define_font_2(context, reader),
+                TagCode::DefineFont3 => self.define_font_3(context, reader),
+                TagCode::DefineFont4 => self.define_font_4(context, reader),
+                TagCode::DefineFontInfo => self.define_font_info(context, reader, 1),
+                TagCode::DefineFontInfo2 => self.define_font_info(context, reader, 2),
+                TagCode::DefineMorphShape => self.define_morph_shape(context, reader, 1),
+                TagCode::DefineMorphShape2 => self.define_morph_shape(context, reader, 2),
+                TagCode::DefineScalingGrid => self.define_scaling_grid(context, reader),
+                TagCode::DefineShape => self.define_shape(context, reader, 1),
+                TagCode::DefineShape2 => self.define_shape(context, reader, 2),
+                TagCode::DefineShape3 => self.define_shape(context, reader, 3),
+                TagCode::DefineShape4 => self.define_shape(context, reader, 4),
+                TagCode::DefineSound => self.define_sound(context, reader),
+                TagCode::DefineVideoStream => self.define_video_stream(context, reader),
+                TagCode::DefineSprite => {
+                    return self.define_sprite(context, reader, chunk_limit);
+                }
+                TagCode::DefineText => self.define_text(context, reader, 1),
+                TagCode::DefineText2 => self.define_text(context, reader, 2),
+                TagCode::DoInitAction => target(context).do_init_action(context, reader),
+                TagCode::DefineSceneAndFrameLabelData => self.scene_and_frame_labels(reader),
+                TagCode::ExportAssets => self.export_assets(context, reader),
+                TagCode::FrameLabel => self.frame_label(reader),
+                TagCode::JpegTables => self.jpeg_tables(context, reader),
+                TagCode::ShowFrame => self.show_frame(reader),
+                TagCode::ScriptLimits => self.script_limits(reader, context.avm1),
+                TagCode::SoundStreamHead => self.sound_stream_head(reader, 1),
+                TagCode::SoundStreamHead2 => self.sound_stream_head(reader, 2),
+                TagCode::VideoFrame => self.preload_video_frame(context, reader),
+                TagCode::DefineBinaryData => self.define_binary_data(context, reader),
+                TagCode::ImportAssets => {
+                    target(context).import_assets(context, reader, 1)?;
+                    return Ok(ControlFlow::Exit);
+                }
+                TagCode::ImportAssets2 => {
+                    target(context).import_assets(context, reader, 2)?;
+                    return Ok(ControlFlow::Exit);
+                }
+                TagCode::DoAbc | TagCode::DoAbc2 => self.preload_bytecode_tag(tag_code, reader),
+                TagCode::SymbolClass => self.preload_symbol_class(reader),
+                TagCode::End => {
+                    progress.has_end_tag.set(true);
+                    return Ok(ControlFlow::Exit);
+                }
+                _ => Ok(()),
+            }?;
+
+            // Each preloaded byte is treated as an operation.
+            if chunk_limit.did_ops_breach_limit(context, tag_len) {
+                return Ok(ControlFlow::Exit);
+            }
+
+            Ok(ControlFlow::Continue)
+        };
+
+        let result = if sub_preload_done {
+            tag_utils::decode_tags(reader, tag_callback)
+        } else {
+            Ok(true)
+        };
+        let is_finished = !progress.awaiting_import.get()
+            && (progress.has_end_tag.get()
+                || result.is_err()
+                || !result.unwrap_or_default()
+                || reader.get_ref().is_empty());
+
+        self.import_exports_of_importer(context);
+
+        if is_finished {
+            if progress.cur_preload_frame.get() == 1 {
+                // If this clip did not have any show frame tags,
+                // treat the end-of-clip as a ShowFrame
+                self.show_frame(reader).unwrap();
+            }
+            // Flag the movie as fully preloaded when we hit the end of the tag stream.
+            progress.next_preload_chunk.set(u64::MAX);
+        } else {
+            let next_chunk =
+                (reader.get_ref().as_ptr() as u64).saturating_sub(swf.data().as_ptr() as u64);
+            progress.next_preload_chunk.set(next_chunk);
+        }
+
+        is_finished
+    }
+
     #[inline]
     fn define_bits_lossless(
         &self,
@@ -3672,7 +3768,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let rect = reader.read_rectangle()?;
         if let Some(character) = self.library_mut(context).character_by_id(id) {
             match character {
-                Character::MovieClip(clip) => clip.set_scaling_grid(rect),
+                Character::MovieClip(clip) => clip.set_scaling_grid(context.gc(), rect),
                 Character::Graphic(graphic) => graphic.set_scaling_grid(rect),
                 _ => tracing::warn!("DefineScalingGrid for invalid ID {}", id),
             }
@@ -4115,16 +4211,25 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let id = reader.read_character_id()?;
         let num_frames = reader.read_u16()?;
 
-        let movie_clip = MovieClip::new_with_data(
-            context.gc(),
+        let shared = MovieClipShared::with_data(
             id,
             self.swf.resize_to_reader(reader),
             num_frames,
+            None,
+            None,
+        );
+        let definition = MovieClipDefinition::new(
+            context.gc(),
+            MovieClipTemplate::Sprite {
+                container: ChildContainer::new(&shared.swf.movie),
+                shared: Gc::new(context.gc(), shared),
+                scaling_grid: None,
+            },
         );
 
         if self
             .library_mut(context)
-            .register_character(id, Character::MovieClip(movie_clip))
+            .register_character(id, Character::MovieClip(definition))
         {
             self.preload_progress.cur_preload_symbol.set(Some(id));
         } else {
@@ -4138,7 +4243,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
             return Ok(ControlFlow::Exit);
         }
 
-        if movie_clip.preload(context, chunk_limit) {
+        if definition.preload(context, chunk_limit) {
             self.preload_progress.cur_preload_symbol.set(None);
 
             Ok(ControlFlow::Continue)
@@ -4225,7 +4330,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         // TODO: do other types of Character need to know their exported name?
         if let Some(character) = library.character_by_id(id) {
             if let Character::MovieClip(clip) = character {
-                let data = Gc::write(mc, clip.0.shared.get());
+                let data = Gc::write(mc, clip.shared());
                 unlock!(data, MovieClipShared, exported_name).set(Some(name));
             } else {
                 // This is fairly common, don't log anything here
@@ -4548,7 +4653,8 @@ impl<'gc, 'a> MovieClip<'gc> {
                                 graphic.set_avm2_class(activation.gc(), class_object)
                             }
                             Some(Character::MovieClip(mc)) => {
-                                mc.set_avm2_class(activation.gc(), Some(class_object))
+                                let data = Gc::write(activation.gc(), mc.shared());
+                                unlock!(data, MovieClipShared, avm2_class).set(Some(class_object));
                             }
                             Some(Character::Avm2Button(btn)) => {
                                 btn.set_avm2_class(activation.gc(), class_object)
@@ -4579,19 +4685,16 @@ impl<'gc, 'a> MovieClip<'gc> {
                                     self.set_avm2_class(activation.gc(), Some(class_object));
                                 }
 
-                                // We also need to register this MovieClip as a character now.
-                                // Use 'instantiate' to clone movie clip data, so future
-                                // instantiations don't reflect changes made to the loaded
-                                // main timeline instance.
-
-                                let instantiated = self.instantiate(activation.gc());
-
+                                let definition = MovieClipDefinition::new(
+                                    activation.gc(),
+                                    MovieClipTemplate::Clip(self.instantiate(activation.gc())),
+                                );
                                 let library = activation
                                     .context
                                     .library
                                     .library_for_movie_mut(movie.clone());
 
-                                library.register_character(id, Character::MovieClip(instantiated));
+                                library.register_character(id, Character::MovieClip(definition));
                             }
                             _ => {
                                 tracing::warn!(
