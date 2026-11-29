@@ -1194,9 +1194,6 @@ pub fn render_base<'gc>(
             false, // we want to do the filter growth for this object ourselves, to know the offsets
             &view_matrix,
         );
-        let mut filters: Vec<Filter> = this.filters().to_owned();
-        filters.retain(|f| !f.impotent());
-
         let width = bounds.width().to_pixels().ceil().max(0.0);
         let height = bounds.height().to_pixels().ceil().max(0.0);
         if width <= u16::MAX as f64 && height <= u16::MAX as f64 {
@@ -1208,7 +1205,15 @@ pub fn render_base<'gc>(
                 y_min: Twips::ZERO,
                 y_max: Twips::from_pixels_i32(height as i32),
             };
-            for filter in &mut filters {
+            let exact_size = this.filters().iter().any(|filter| {
+                !filter.impotent()
+                    && matches!(
+                        filter,
+                        Filter::DisplacementMapFilter(_) | Filter::ShaderFilter(_)
+                    )
+            });
+            for filter in this.filters().iter().filter(|filter| !filter.impotent()) {
+                let mut filter = filter.clone();
                 // Scaling is done by the view matrix only, nothing in-between
                 filter.scale(view_matrix.a, view_matrix.d);
                 filter_rect = filter.calculate_dest_rect(filter_rect);
@@ -1227,12 +1232,6 @@ pub fn render_base<'gc>(
                     this.base().bitmap_cache_mut().as_mut().and_then(|cache| {
                         let dirty = cache.is_dirty(&base_transform.matrix, width, height);
                         if dirty {
-                            let exact_size = filters.iter().any(|filter| {
-                                matches!(
-                                    filter,
-                                    Filter::DisplacementMapFilter(_) | Filter::ShaderFilter(_)
-                                )
-                            });
                             cache.update(
                                 context.gc_context,
                                 context.renderer,
@@ -1270,7 +1269,19 @@ pub fn render_base<'gc>(
                 base_transform,
                 bounds,
                 draw_offset,
-                filters,
+                filters: if dirty {
+                    this.filters()
+                        .iter()
+                        .filter(|filter| !filter.impotent())
+                        .map(|filter| {
+                            let mut filter = filter.clone();
+                            filter.scale(view_matrix.a, view_matrix.d);
+                            filter
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
         } else {
             if context.bitmap_cache == BitmapCacheMode::Stage
