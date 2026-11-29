@@ -1810,6 +1810,7 @@ impl<'gc> MovieClip<'gc> {
 
         let mut removed_frame_scripts: Vec<DisplayObject<'gc>> = vec![];
 
+        let keeps_rewind = is_rewind && !self.0.shared.get().has_eager_tags();
         let mut rewind = if is_rewind {
             self.0.shared.get().rewind_to(clamped_frame)
         } else {
@@ -1875,7 +1876,7 @@ impl<'gc> MovieClip<'gc> {
             // reached them in.
             goto_commands.sort_by_key(|params| params.index);
 
-            if is_rewind && self.current_frame() == clamped_frame {
+            if keeps_rewind && self.current_frame() == clamped_frame {
                 rewind = Some(self.0.shared.get().keep_rewind(
                     clamped_frame,
                     std::mem::take(&mut goto_commands),
@@ -5000,6 +5001,10 @@ impl<'gc> MovieClipShared<'gc> {
 
     fn library_mut<'a>(&self, context: &'a mut UpdateContext<'gc>) -> &'a mut MovieLibrary<'gc> {
         context.library.library_for_movie_mut(self.movie())
+    }
+
+    fn has_eager_tags(&self) -> bool {
+        !self.cell.borrow().eager_tags.is_empty()
     }
 
     fn take_eager_tags(&self, frame: FrameNumber) -> Option<EagerTags> {
