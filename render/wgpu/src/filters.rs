@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
 use crate::Texture;
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::filters::bevel::BevelFilter;
 use crate::filters::blur::BlurFilter;
@@ -23,7 +23,6 @@ use crate::filters::shader::ShaderFilter;
 use crate::surface::target::CommandTarget;
 use bytemuck::{Pod, Zeroable};
 use ruffle_render::filters::Filter;
-use wgpu::util::StagingBelt;
 use wgpu::vertex_attr_array;
 
 #[derive(Clone, Copy, Debug)]
@@ -227,7 +226,7 @@ impl Filters {
         descriptors: &Descriptors,
         draw_encoder: &mut wgpu::CommandEncoder,
         texture_pool: &mut TexturePool,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         source: FilterSource,
         filter: Filter,
         destination: Option<&Texture>,
@@ -237,7 +236,7 @@ impl Filters {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 &source,
                 &filter,
             )),
@@ -245,7 +244,7 @@ impl Filters {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 &source,
                 &filter,
                 destination,
@@ -254,6 +253,7 @@ impl Filters {
                 descriptors,
                 texture_pool,
                 draw_encoder,
+                uploads,
                 &source,
                 shader,
             )),
@@ -261,7 +261,7 @@ impl Filters {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 &source,
                 &filter,
                 &self.blur,
@@ -271,7 +271,7 @@ impl Filters {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 &source,
                 &filter,
                 &self.blur,
@@ -281,7 +281,7 @@ impl Filters {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 &source,
                 &filter,
                 &self.blur,
@@ -290,7 +290,7 @@ impl Filters {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 &source,
                 &filter,
             ),
@@ -325,7 +325,7 @@ impl Filters {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 &source,
                 &Default::default(),
             )

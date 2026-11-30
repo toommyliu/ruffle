@@ -1,6 +1,6 @@
 use crate::Texture;
 use crate::backend::RenderTargetMode;
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::filters::{FilterSource, FilterVertex, VERTEX_BUFFERS_DESCRIPTION_FILTERS};
 use crate::surface::target::CommandTarget;
@@ -8,7 +8,6 @@ use crate::utils::SampleCountMap;
 use bytemuck::{Pod, Zeroable};
 use std::sync::OnceLock;
 use swf::{BlurFilter as BlurFilterArgs, Fixed16};
-use wgpu::util::StagingBelt;
 use wgpu::{BufferSlice, CommandEncoder, RenderPipeline, TextureView};
 
 /// This is a 1:1 match of `struct Filter` in `blur.wgsl`. See that, and the usage below, for more info.
@@ -226,13 +225,8 @@ pub struct BlurFilter {
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group_layout_2d: wgpu::BindGroupLayout,
     pipeline_layout_2d: wgpu::PipelineLayout,
-    uniform_buffer_2d: wgpu::Buffer,
     pipelines_2d: SampleCountMap<OnceLock<wgpu::RenderPipeline>>,
     pipeline_layout: wgpu::PipelineLayout,
-    vertex_buffer: wgpu::Buffer,
-    uniform_buffer: wgpu::Buffer,
-    vertices_size: wgpu::BufferSize,
-    uniform_size: wgpu::BufferSize,
     pipelines: SampleCountMap<OnceLock<wgpu::RenderPipeline>>,
 }
 
@@ -292,31 +286,10 @@ impl BlurFilter {
                 ],
                 label: create_debug_label!("Single pass blur filter binds").as_deref(),
             });
-        let uniform_buffer_2d = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: uniform_size_2d,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let pipeline_layout_2d = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&bind_group_layout_2d)],
             immediate_size: 0,
-        });
-
-        let vertices_size = std::mem::size_of::<[FilterVertex; 4]>() as u64;
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: vertices_size,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: uniform_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -360,15 +333,10 @@ impl BlurFilter {
             pipelines_grow: Default::default(),
             bind_group_layout_2d,
             pipeline_layout_2d,
-            uniform_buffer_2d,
             pipelines_2d: Default::default(),
             pipelines: Default::default(),
             pipeline_layout,
-            vertex_buffer,
-            uniform_buffer,
             bind_group_layout,
-            vertices_size: wgpu::BufferSize::new(vertices_size).expect("Definitely not zero."),
-            uniform_size: wgpu::BufferSize::new(uniform_size).expect("Definitely not zero."),
         }
     }
 
@@ -427,7 +395,7 @@ impl BlurFilter {
         descriptors: &Descriptors,
         texture_pool: &mut TexturePool,
         draw_encoder: &mut wgpu::CommandEncoder,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         source: &FilterSource,
         filter: &BlurFilterArgs,
         destination: Option<&Texture>,
@@ -444,7 +412,7 @@ impl BlurFilter {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 source,
                 filter,
                 destination,
@@ -482,7 +450,7 @@ impl BlurFilter {
         self.apply_two_pass_in_place(
             descriptors,
             draw_encoder,
-            staging_belt,
+            uploads,
             [&steps, &target],
             &[InPlaceBlur {
                 source: FilterSource {
@@ -503,7 +471,7 @@ impl BlurFilter {
         descriptors: &Descriptors,
         texture_pool: &mut TexturePool,
         draw_encoder: &mut wgpu::CommandEncoder,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         source: &FilterSource,
         filter: &BlurFilterArgs,
         destination: Option<&Texture>,
@@ -526,7 +494,7 @@ impl BlurFilter {
                 descriptors,
                 texture_pool,
                 draw_encoder,
-                staging_belt,
+                uploads,
                 source,
                 &kernels,
                 destination.filter(|destination| destination.texture != *source.texture),
@@ -565,9 +533,10 @@ impl BlurFilter {
             draw_encoder,
         );
 
-        staging_belt
-            .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
-            .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
+        let vertices = uploads.vertices(
+            &descriptors.device,
+            bytemuck::cast_slice(&[source.vertices()]),
+        );
 
         let mut first = true;
         for _ in 0..(filter.num_passes() as usize) {
@@ -589,7 +558,7 @@ impl BlurFilter {
                         first = false;
                         (
                             source.view,
-                            self.vertex_buffer.slice(..),
+                            vertices.slice(),
                             source.texture.width() as f32,
                             source.texture.height() as f32,
                             source.uv_bounds(),
@@ -625,9 +594,7 @@ impl BlurFilter {
                     last_weight: kernel.last_weight,
                     uv_bounds,
                 };
-                staging_belt
-                    .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
-                    .copy_from_slice(bytemuck::cast_slice(&[uniform]));
+                let uniform = uploads.uniform(descriptors, bytemuck::cast_slice(&[uniform]));
 
                 if let Some(destination) = into_destination {
                     let target = CommandTarget::new(
@@ -650,6 +617,7 @@ impl BlurFilter {
                         &target,
                         previous_view,
                         previous_vertices,
+                        &uniform,
                     );
                     return Some(target);
                 }
@@ -661,6 +629,7 @@ impl BlurFilter {
                     &flop,
                     previous_view,
                     previous_vertices,
+                    &uniform,
                 );
 
                 std::mem::swap(&mut flip, &mut flop);
@@ -683,7 +652,7 @@ impl BlurFilter {
         descriptors: &Descriptors,
         texture_pool: &mut TexturePool,
         draw_encoder: &mut wgpu::CommandEncoder,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         source: &FilterSource,
         kernels: &[Kernel; 2],
         destination: Option<&Texture>,
@@ -712,15 +681,7 @@ impl BlurFilter {
             draw_encoder,
         );
         let uniform = Blur2dUniform::new(source, kernels);
-        staging_belt
-            .write_buffer(
-                draw_encoder,
-                &self.uniform_buffer_2d,
-                0,
-                wgpu::BufferSize::new(std::mem::size_of::<Blur2dUniform>() as u64)
-                    .expect("Definitely not zero."),
-            )
-            .copy_from_slice(bytemuck::cast_slice(&[uniform]));
+        let uniform = uploads.uniform(descriptors, bytemuck::cast_slice(&[uniform]));
 
         let bind_group = descriptors
             .device
@@ -740,7 +701,7 @@ impl BlurFilter {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: self.uniform_buffer_2d.as_entire_binding(),
+                        resource: uniform.binding(),
                     },
                 ],
             });
@@ -779,7 +740,7 @@ impl BlurFilter {
         &self,
         descriptors: &Descriptors,
         draw_encoder: &mut wgpu::CommandEncoder,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         target: &CommandTarget,
         blurs: &[(FilterSource, &BlurFilterArgs)],
     ) {
@@ -795,13 +756,8 @@ impl BlurFilter {
             uniform[..size]
                 .copy_from_slice(bytemuck::bytes_of(&Blur2dUniform::new(source, &kernels)));
         }
-        let (uniforms, uniforms_offset) = descriptors.scratch.lock().expect("Scratch lock").write(
-            &descriptors.device,
-            staging_belt,
-            draw_encoder,
-            &uniforms,
-            stride as u64,
-        );
+        let (uniforms, uniforms_offset) =
+            uploads.write(&descriptors.device, &uniforms, stride as u64);
         let bind_group = descriptors
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -888,7 +844,7 @@ impl BlurFilter {
         &self,
         descriptors: &Descriptors,
         draw_encoder: &mut wgpu::CommandEncoder,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         targets: [&CommandTarget; 2],
         blurs: &[InPlaceBlur],
     ) {
@@ -998,31 +954,19 @@ impl BlurFilter {
             );
         }
         let resamples = blurs.iter().any(|blur| blur.factor != (1, 1));
-        let mut scratch = descriptors.scratch.lock().expect("Scratch lock");
-        let uniforms = scratch.write(
-            &descriptors.device,
-            staging_belt,
-            draw_encoder,
-            &uniforms,
-            stride as u64,
-        );
+        let uniforms = uploads.write(&descriptors.device, &uniforms, stride as u64);
         let resample_uniforms = resamples.then(|| {
-            scratch.write(
+            uploads.write(
                 &descriptors.device,
-                staging_belt,
-                draw_encoder,
                 &resample_uniforms,
                 resample_stride as u64,
             )
         });
-        let (vertices, vertices_offset) = scratch.write(
+        let (vertices, vertices_offset) = uploads.write(
             &descriptors.device,
-            staging_belt,
-            draw_encoder,
             bytemuck::cast_slice(&vertices),
             stride as u64,
         );
-        drop(scratch);
         let vertices_size = std::mem::size_of::<[FilterVertex; 4]>() as u64;
         let sample_count = first.source.texture.sample_count();
         let sampler = descriptors.bitmap_samplers.get_sampler(false, true);
@@ -1139,6 +1083,7 @@ impl BlurFilter {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn render_with_uniform_buffers(
         &self,
         descriptors: &Descriptors,
@@ -1147,6 +1092,7 @@ impl BlurFilter {
         destination: &CommandTarget,
         source: &TextureView,
         vertices: BufferSlice,
+        uniform: &crate::buffer_pool::UploadedRange,
     ) {
         let filter_group = descriptors
             .device
@@ -1166,7 +1112,7 @@ impl BlurFilter {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: self.uniform_buffer.as_entire_binding(),
+                        resource: uniform.binding(),
                     },
                 ],
             });

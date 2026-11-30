@@ -5,7 +5,7 @@ use ruffle_render::{
 
 use crate::{
     backend::RenderTargetMode,
-    buffer_pool::TexturePool,
+    buffer_pool::{FrameUploads, TexturePool},
     descriptors::Descriptors,
     pixel_bender::{ShaderMode, run_pixelbender_shader_impl},
     surface::target::CommandTarget,
@@ -27,6 +27,7 @@ impl ShaderFilter {
         descriptors: &Descriptors,
         texture_pool: &mut TexturePool,
         draw_encoder: &mut wgpu::CommandEncoder,
+        uploads: &mut FrameUploads,
         source: &FilterSource<'a>,
         mut filter: ShaderFilterArgs<'a>,
     ) -> CommandTarget {
@@ -62,6 +63,7 @@ impl ShaderFilter {
             &filter.shader_args,
             target.color_texture(),
             draw_encoder,
+            uploads,
             target.color_attachments(),
             target.sample_count(),
             source,

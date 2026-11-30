@@ -9,7 +9,7 @@ use self::chunk::{Chunk, ChunkBlendMode, CommandRenderer, DrawCommand};
 use self::commands::chunk_blends;
 use crate::backend::RenderTargetMode;
 use crate::blend::ComplexBlend;
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::filters::FilterSource;
 use crate::mesh::Mesh;
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
@@ -69,7 +69,7 @@ impl Surface {
         frame_view: &wgpu::TextureView,
         render_target_mode: RenderTargetMode,
         descriptors: &'global Descriptors,
-        staging_belt: &'global mut wgpu::util::StagingBelt,
+        uploads: &'global mut FrameUploads,
         chunk_buffers: &'global mut ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'global Vec<Mesh>,
@@ -82,7 +82,7 @@ impl Surface {
             descriptors,
             meshes,
             commands,
-            staging_belt,
+            uploads,
             chunk_buffers,
             draw_encoder,
             layer,
@@ -107,7 +107,7 @@ impl Surface {
         descriptors: &'encoder Descriptors,
         meshes: &'encoder Vec<Mesh>,
         commands: CommandList,
-        staging_belt: &'encoder mut wgpu::util::StagingBelt,
+        uploads: &'encoder mut FrameUploads,
         chunk_buffers: &'encoder mut ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         nearest_layer: LayerRef<'encoder>,
@@ -131,7 +131,7 @@ impl Surface {
         let mut lists = chunk_blends(
             commands,
             descriptors,
-            staging_belt,
+            uploads,
             chunk_buffers,
             draw_encoder,
             meshes,
@@ -153,13 +153,12 @@ impl Surface {
                     transforms,
                     quads,
                 } => {
-                    lists.buffers.copy_to(
+                    let (transforms_group, transform_offset, vertices) = lists.buffers.upload(
                         chunk_buffers,
-                        &descriptors.device,
+                        descriptors,
                         transforms,
                         quads,
-                        staging_belt,
-                        draw_encoder,
+                        uploads,
                     );
                     let chunk = &lists.commands[commands];
                     let masks_after = chunk
@@ -201,11 +200,11 @@ impl Surface {
                         target.reseed(&mut render_pass, descriptors, image, needs_stencil);
                     }
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
-                    render_pass.set_bind_group(1, &chunk_buffers.bind_group, &[]);
+                    render_pass.set_bind_group(1, transforms_group, &[transform_offset]);
                     let mut renderer = CommandRenderer::new(
                         &self.pipelines,
                         descriptors,
-                        chunk_buffers,
+                        vertices.as_ref().map(|v| v.slice()),
                         mask_state,
                         needs_stencil,
                         opaque,
@@ -257,6 +256,7 @@ impl Surface {
                         ],
                         parent_blend_buffer.texture(),
                         draw_encoder,
+                        uploads,
                         color,
                         sample_count,
                         &FilterSource::for_entire_texture(texture.texture(), texture.view()),
@@ -311,17 +311,14 @@ impl Surface {
                             rect.height as f32 / height,
                         ]
                     });
-                    let (region_buffer, region_offset) =
-                        descriptors.scratch.lock().expect("Scratch lock").write(
-                            &descriptors.device,
-                            staging_belt,
-                            draw_encoder,
-                            bytemuck::cast_slice(&rect),
-                            descriptors
-                                .limits
-                                .min_uniform_buffer_offset_alignment
-                                .into(),
-                        );
+                    let (region_buffer, region_offset) = uploads.write(
+                        &descriptors.device,
+                        bytemuck::cast_slice(&rect),
+                        descriptors
+                            .limits
+                            .min_uniform_buffer_offset_alignment
+                            .into(),
+                    );
 
                     let blend_bind_group =
                         descriptors
@@ -432,11 +429,7 @@ impl Surface {
                     render_pass.draw_indexed(0..6, 0, 0..1);
                 }
             }
-            crate::backend::submit_if_too_many_passes(
-                descriptors,
-                staging_belt,
-                draw_encoder.recorder,
-            );
+            crate::backend::submit_if_too_many_passes(descriptors, uploads, draw_encoder.recorder);
         }
 
         chunk_buffers.return_lists(lists);
@@ -458,18 +451,5 @@ impl Surface {
 
     pub fn size(&self) -> wgpu::Extent3d {
         self.size
-    }
-}
-
-fn write_buffer(
-    staging_belt: &mut wgpu::util::StagingBelt,
-    encoder: &mut wgpu::CommandEncoder,
-    buffer: &wgpu::Buffer,
-    data: &[u8],
-) {
-    if let Some(size) = wgpu::BufferSize::new(data.len() as u64) {
-        staging_belt
-            .write_buffer(encoder, buffer, 0, size)
-            .copy_from_slice(data);
     }
 }

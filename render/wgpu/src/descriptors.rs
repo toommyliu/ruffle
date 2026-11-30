@@ -1,4 +1,3 @@
-use crate::buffer_pool::ScratchBuffer;
 use crate::filters::{FilterVertex, Filters};
 use crate::layouts::BindLayouts;
 use crate::shaders::Shaders;
@@ -36,7 +35,6 @@ pub struct Descriptors {
     /// Set when complex blends read the pixels below in the shader
     /// (`Features::FRAMEBUFFER_FETCH`) rather than from a copy of the target.
     pub fetch_blend: Option<wgpu::BindGroup>,
-    pub scratch: Mutex<ScratchBuffer>,
 }
 
 impl Debug for Descriptors {
@@ -68,7 +66,6 @@ impl Descriptors {
         for mode in 0..6 {
             modes[mode * complex_direct_mode_stride as usize / 4] = mode as u32;
         }
-        let scratch = Mutex::new(ScratchBuffer::new(&device));
         let complex_direct_modes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: create_debug_label!("Complex blend modes").as_deref(),
             contents: bytemuck::cast_slice(&modes),
@@ -112,7 +109,6 @@ impl Descriptors {
             complex_direct_modes,
             complex_direct_mode_stride,
             fetch_blend,
-            scratch,
         }
     }
 

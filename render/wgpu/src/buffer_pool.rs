@@ -316,16 +316,20 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
 /// keeps its shared memory in the browser's GPU process until the JavaScript
 /// collector finds it.
 #[derive(Debug)]
-pub struct ScratchBuffer {
+pub struct FrameUploads {
+    belt: wgpu::util::StagingBelt,
+    encoder: Option<wgpu::CommandEncoder>,
     buffer: wgpu::Buffer,
     used: u64,
     retired: Vec<wgpu::Buffer>,
 }
 
-impl ScratchBuffer {
+impl FrameUploads {
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
             buffer: Self::create(device, 256 * 1024),
+            belt: wgpu::util::StagingBelt::new(device.clone(), 65536),
+            encoder: None,
             used: 0,
             retired: Vec::new(),
         }
@@ -345,34 +349,102 @@ impl ScratchBuffer {
     pub fn write(
         &mut self,
         device: &wgpu::Device,
-        staging_belt: &mut wgpu::util::StagingBelt,
-        encoder: &mut wgpu::CommandEncoder,
         data: &[u8],
         alignment: u64,
-    ) -> (wgpu::Buffer, wgpu::BufferAddress) {
-        let size = wgpu::BufferSize::new(data.len() as u64).expect("Scratch data isn't empty");
+    ) -> (wgpu::Buffer, u64) {
+        self.write_range(device, data, alignment, data.len() as u64)
+    }
+
+    pub fn write_range(
+        &mut self,
+        device: &wgpu::Device,
+        data: &[u8],
+        alignment: u64,
+        binding_size: u64,
+    ) -> (wgpu::Buffer, u64) {
         let mut offset = self.used.next_multiple_of(alignment);
-        if offset + size.get() > self.buffer.size() {
-            let grown = Self::create(
-                device,
-                (self.buffer.size() * 2).max(size.get().next_power_of_two()),
-            );
+        if offset + binding_size > self.buffer.size() {
+            let size = (self.buffer.size() * 2)
+                .max(binding_size.next_power_of_two())
+                .min(device.limits().max_buffer_size)
+                .min(u32::MAX as u64 & !3);
+            let grown = Self::create(device, size);
             self.retired
                 .push(std::mem::replace(&mut self.buffer, grown));
             offset = 0;
         }
-        staging_belt
-            .write_buffer(encoder, &self.buffer, offset, size)
-            .copy_from_slice(data);
-        self.used = offset + size.get();
+        if let Some(size) = wgpu::BufferSize::new(data.len() as u64) {
+            let encoder = self
+                .encoder
+                .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
+            self.belt
+                .write_buffer(encoder, &self.buffer, offset, size)
+                .copy_from_slice(data);
+            self.used = offset + size.get();
+        }
         (self.buffer.clone(), offset)
     }
 
-    /// Call once everything recorded since the last call has been submitted.
-    pub fn reset(&mut self) {
+    pub fn uniform(&mut self, descriptors: &Descriptors, data: &[u8]) -> UploadedRange {
+        self.upload(
+            &descriptors.device,
+            data,
+            descriptors
+                .limits
+                .min_uniform_buffer_offset_alignment
+                .into(),
+        )
+    }
+
+    pub fn vertices(&mut self, device: &wgpu::Device, data: &[u8]) -> UploadedRange {
+        self.upload(device, data, wgpu::COPY_BUFFER_ALIGNMENT)
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, data: &[u8], alignment: u64) -> UploadedRange {
+        let (buffer, offset) = self.write(device, data, alignment);
+        UploadedRange {
+            buffer,
+            offset,
+            size: data.len() as u64,
+        }
+    }
+
+    pub fn finish_before_draws(
+        &mut self,
+        device: &wgpu::Device,
+        draws: &mut wgpu::CommandEncoder,
+    ) -> impl Iterator<Item = wgpu::CommandBuffer> + use<> {
+        self.belt.finish();
+        let copies = self.encoder.take().map(wgpu::CommandEncoder::finish);
+        let draws = std::mem::replace(draws, device.create_command_encoder(&Default::default()));
+        copies.into_iter().chain([draws.finish()])
+    }
+
+    pub fn recall(&mut self) {
+        self.belt.recall();
         self.used = 0;
         for buffer in self.retired.drain(..) {
             buffer.destroy();
         }
+    }
+}
+
+pub struct UploadedRange {
+    buffer: wgpu::Buffer,
+    offset: u64,
+    size: u64,
+}
+
+impl UploadedRange {
+    pub fn binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buffer,
+            offset: self.offset,
+            size: wgpu::BufferSize::new(self.size),
+        })
+    }
+
+    pub fn slice(&self) -> wgpu::BufferSlice<'_> {
+        self.buffer.slice(self.offset..self.offset + self.size)
     }
 }

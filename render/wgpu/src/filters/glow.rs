@@ -1,5 +1,5 @@
 use crate::backend::RenderTargetMode;
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::filters::blur::BlurFilter;
 use crate::filters::{
@@ -10,7 +10,6 @@ use crate::utils::SampleCountMap;
 use bytemuck::{Pod, Zeroable};
 use std::sync::OnceLock;
 use swf::GlowFilter as GlowFilterArgs;
-use wgpu::util::StagingBelt;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable, PartialEq)]
@@ -42,10 +41,6 @@ impl GlowUniform {
 pub struct GlowFilter {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
-    vertex_buffer: wgpu::Buffer,
-    uniform_buffer: wgpu::Buffer,
-    vertices_size: wgpu::BufferSize,
-    uniform_size: wgpu::BufferSize,
     pipeline: SampleCountMap<OnceLock<wgpu::RenderPipeline>>,
 }
 
@@ -94,21 +89,6 @@ impl GlowFilter {
             label: create_debug_label!("Blur filter binds").as_deref(),
         });
 
-        let vertices_size = std::mem::size_of::<[FilterVertexWithBlur; 4]>() as u64;
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: vertices_size,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: uniform_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&bind_group_layout)],
@@ -118,11 +98,7 @@ impl GlowFilter {
         Self {
             pipeline: Default::default(),
             pipeline_layout,
-            vertex_buffer,
-            uniform_buffer,
             bind_group_layout,
-            uniform_size: wgpu::BufferSize::new(uniform_size).expect("Definitely not zero."),
-            vertices_size: wgpu::BufferSize::new(vertices_size).expect("Definitely not zero."),
         }
     }
 
@@ -173,7 +149,7 @@ impl GlowFilter {
         descriptors: &Descriptors,
         texture_pool: &mut TexturePool,
         draw_encoder: &mut wgpu::CommandEncoder,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         source: &FilterSource,
         filter: &GlowFilterArgs,
         blur_filter: &BlurFilter,
@@ -186,7 +162,7 @@ impl GlowFilter {
             descriptors,
             texture_pool,
             draw_encoder,
-            staging_belt,
+            uploads,
             source,
             &filter.inner_blur_filter(),
             None,
@@ -212,14 +188,14 @@ impl GlowFilter {
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             draw_encoder,
         );
-        staging_belt
-            .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
-            .copy_from_slice(bytemuck::cast_slice(&[GlowUniform::new(filter)]));
-        staging_belt
-            .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
-            .copy_from_slice(bytemuck::cast_slice(&[
-                source.vertices_with_blur_offset(&blurred_source, blur_offset)
-            ]));
+        let uniform = uploads.uniform(
+            descriptors,
+            bytemuck::cast_slice(&[GlowUniform::new(filter)]),
+        );
+        let vertices = uploads.vertices(
+            &descriptors.device,
+            bytemuck::cast_slice(&[source.vertices_with_blur_offset(&blurred_source, blur_offset)]),
+        );
         let filter_group = descriptors
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -238,7 +214,7 @@ impl GlowFilter {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: self.uniform_buffer.as_entire_binding(),
+                        resource: uniform.binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -256,7 +232,7 @@ impl GlowFilter {
 
         render_pass.set_bind_group(0, &filter_group, &[0]);
 
-        render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        render_pass.set_vertex_buffer(0, vertices.slice());
         render_pass.set_index_buffer(
             descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,
@@ -271,7 +247,7 @@ impl GlowFilter {
         &self,
         descriptors: &Descriptors,
         draw_encoder: &mut wgpu::CommandEncoder,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         target: &CommandTarget,
         glows: &[(FilterSource, FilterSource, (u32, u32), &GlowFilterArgs)],
     ) {
@@ -291,22 +267,13 @@ impl GlowFilter {
             .iter()
             .map(|(source, blurred, factor, _)| source.vertices_with_reduced_blur(blurred, *factor))
             .collect();
-        let mut scratch = descriptors.scratch.lock().expect("Scratch lock");
-        let (uniforms, uniforms_offset) = scratch.write(
+        let (uniforms, uniforms_offset) =
+            uploads.write(&descriptors.device, &uniforms, stride as u64);
+        let (vertices, vertices_offset) = uploads.write(
             &descriptors.device,
-            staging_belt,
-            draw_encoder,
-            &uniforms,
-            stride as u64,
-        );
-        let (vertices, vertices_offset) = scratch.write(
-            &descriptors.device,
-            staging_belt,
-            draw_encoder,
             bytemuck::cast_slice(&vertices),
             stride as u64,
         );
-        drop(scratch);
         let filter_group = descriptors
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {

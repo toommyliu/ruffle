@@ -1,11 +1,10 @@
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::filters::FilterSource;
 use crate::filters::blur::BlurFilter;
 use crate::filters::glow::GlowFilter;
 use crate::surface::target::CommandTarget;
 use swf::DropShadowFilter as DropShadowFilterArgs;
-use wgpu::util::StagingBelt;
 
 /// Drop shadow is just Glow with an offset.
 /// None of this strictly needs to be a struct,
@@ -18,7 +17,7 @@ impl DropShadowFilter {
         descriptors: &Descriptors,
         texture_pool: &mut TexturePool,
         draw_encoder: &mut wgpu::CommandEncoder,
-        staging_belt: &mut StagingBelt,
+        uploads: &mut FrameUploads,
         source: &FilterSource,
         filter: &DropShadowFilterArgs,
         blur_filter: &BlurFilter,
@@ -32,7 +31,7 @@ impl DropShadowFilter {
             descriptors,
             texture_pool,
             draw_encoder,
-            staging_belt,
+            uploads,
             source,
             &filter.inner_glow_filter(),
             blur_filter,

@@ -1,5 +1,5 @@
 use crate::buffer_builder::BufferBuilder;
-use crate::buffer_pool::{BufferPool, TexturePool};
+use crate::buffer_pool::{BufferPool, FrameUploads, TexturePool};
 use crate::context3d::WgpuContext3D;
 use crate::filters::{FilterSource, InPlaceBlur};
 use crate::mesh::{CommonGradient, Mesh, PendingDraw};
@@ -574,7 +574,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     &self.descriptors,
                     &self.meshes,
                     entry.commands,
-                    &mut self.active_frame.staging_belt,
+                    &mut self.active_frame.uploads,
                     &mut self.chunk_buffers,
                     &mut self
                         .profiler
@@ -599,7 +599,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     &self.descriptors,
                     &self.meshes,
                     entry.commands,
-                    &mut self.active_frame.staging_belt,
+                    &mut self.active_frame.uploads,
                     &mut self.chunk_buffers,
                     &mut scope.scope("Draw to CAB"),
                     LayerRef::None,
@@ -609,7 +609,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     &self.descriptors,
                     &mut scope,
                     &mut self.offscreen_texture_pool,
-                    &mut self.active_frame.staging_belt,
+                    &mut self.active_frame.uploads,
                     FilterSource::for_entire_texture(target.color_texture(), target.color_view()),
                     entry.filters,
                     texture,
@@ -670,7 +670,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             &self.descriptors,
             &self.meshes,
             commands,
-            &mut self.active_frame.staging_belt,
+            &mut self.active_frame.uploads,
             &mut self.chunk_buffers,
             &mut self
                 .profiler
@@ -748,7 +748,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 &mut self
                     .profiler
                     .scope("Blur CAB atlas", &mut self.active_frame.command_encoder),
-                &mut self.active_frame.staging_belt,
+                &mut self.active_frame.uploads,
                 [&steps, &blur_target],
                 &double,
             );
@@ -759,7 +759,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 &mut self
                     .profiler
                     .scope("Blur CAB atlas", &mut self.active_frame.command_encoder),
-                &mut self.active_frame.staging_belt,
+                &mut self.active_frame.uploads,
                 &blur_target,
                 &single,
             );
@@ -793,7 +793,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 &mut self
                     .profiler
                     .scope("Glow CAB atlas", &mut self.active_frame.command_encoder),
-                &mut self.active_frame.staging_belt,
+                &mut self.active_frame.uploads,
                 &glow_target,
                 &glows,
             );
@@ -820,7 +820,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                         .profiler
                         .scope("Filters", &mut self.active_frame.command_encoder),
                     &mut self.offscreen_texture_pool,
-                    &mut self.active_frame.staging_belt,
+                    &mut self.active_frame.uploads,
                     atlas_part(atlas, point, texture),
                     entry.filters,
                     texture,
@@ -1005,7 +1005,7 @@ fn filter_into_cache(
     descriptors: &Descriptors,
     scope: &mut Scope<'_, wgpu::CommandEncoder>,
     texture_pool: &mut TexturePool,
-    staging_belt: &mut wgpu::util::StagingBelt,
+    uploads: &mut FrameUploads,
     source: FilterSource,
     filters: Vec<Filter>,
     cache: &Texture,
@@ -1019,7 +1019,7 @@ fn filter_into_cache(
         descriptors,
         &mut scope.scope(first.name()),
         texture_pool,
-        staging_belt,
+        uploads,
         source,
         first,
         (last == 0).then_some(cache),
@@ -1029,7 +1029,7 @@ fn filter_into_cache(
             descriptors,
             &mut scope.scope(filter.name()),
             texture_pool,
-            staging_belt,
+            uploads,
             FilterSource::for_entire_texture(target.color_texture(), target.color_view()),
             filter,
             (i == last).then_some(cache),
@@ -1209,7 +1209,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     a: f64::from(clear.a) / 255.0,
                 }),
                 &self.descriptors,
-                &mut self.active_frame.staging_belt,
+                &mut self.active_frame.uploads,
                 &mut self.chunk_buffers,
                 &mut self
                     .profiler
@@ -1222,7 +1222,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         }
         self.profiler
             .resolve_queries(&mut self.active_frame.command_encoder);
-        self.active_frame.staging_belt.finish();
 
         match frame_output {
             Some(frame_output) => {
@@ -1248,11 +1247,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             self.mesh_buffers.end_frame();
         }
         self.dropped_textures.destroy();
-        self.descriptors
-            .scratch
-            .lock()
-            .expect("Scratch lock")
-            .reset();
         self.count_pool_bytes();
         self.profiler
             .end_frame()
@@ -1423,7 +1417,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             frame_output.view(),
             RenderTargetMode::FreshWithTexture(target.get_texture()),
             &self.descriptors,
-            &mut self.active_frame.staging_belt,
+            &mut self.active_frame.uploads,
             &mut self.chunk_buffers,
             &mut self
                 .profiler
@@ -1504,7 +1498,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             &self.descriptors,
             &mut self.active_frame.command_encoder,
             &mut self.offscreen_texture_pool,
-            &mut self.active_frame.staging_belt,
+            &mut self.active_frame.uploads,
             FilterSource {
                 texture: &source_texture.texture,
                 view: source_texture.view(),
@@ -1675,6 +1669,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             arguments,
             &target_texture.texture,
             &mut self.active_frame.command_encoder,
+            &mut self.active_frame.uploads,
             Some(wgpu::RenderPassColorAttachment {
                 view: frame_output.view(),
                 resolve_target: None,
@@ -1906,7 +1901,7 @@ impl RenderTargetMode {
 }
 
 pub struct ActiveFrame {
-    pub staging_belt: wgpu::util::StagingBelt,
+    pub uploads: FrameUploads,
     pub command_encoder: wgpu::CommandEncoder,
     draws_since_flush: u32,
 }
@@ -1954,22 +1949,17 @@ const MAX_PASSES_PER_SUBMIT: u64 = 512;
 
 pub(crate) fn submit_if_too_many_passes(
     descriptors: &Descriptors,
-    staging_belt: &mut wgpu::util::StagingBelt,
+    uploads: &mut FrameUploads,
     encoder: &mut wgpu::CommandEncoder,
 ) {
     if passes_since_submit() <= MAX_PASSES_PER_SUBMIT {
         return;
     }
-    staging_belt.finish();
-    let recorded = std::mem::replace(
-        encoder,
-        descriptors
-            .device
-            .create_command_encoder(&Default::default()),
-    );
-    descriptors.queue.submit(Some(recorded.finish()));
+    descriptors
+        .queue
+        .submit(uploads.finish_before_draws(&descriptors.device, encoder));
     note_submit();
-    staging_belt.recall();
+    uploads.recall();
 }
 
 impl ActiveFrame {
@@ -1980,7 +1970,7 @@ impl ActiveFrame {
             command_encoder: descriptors
                 .device
                 .create_command_encoder(&Default::default()),
-            staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
+            uploads: FrameUploads::new(&descriptors.device),
             draws_since_flush: 0,
         }
     }
@@ -1993,35 +1983,22 @@ impl ActiveFrame {
     ) -> SubmissionIndex {
         note_submit();
         self.draws_since_flush = 0;
-        self.staging_belt.finish();
-        let draw_encoder = std::mem::replace(
-            &mut self.command_encoder,
-            descriptors
-                .device
-                .create_command_encoder(&Default::default()),
-        );
-        let index = target.submit(
-            &descriptors.device,
-            &descriptors.queue,
-            Some(draw_encoder.finish()),
-            frame,
-        );
-        self.staging_belt.recall();
+        let commands = self
+            .uploads
+            .finish_before_draws(&descriptors.device, &mut self.command_encoder);
+        let index = target.submit(&descriptors.device, &descriptors.queue, commands, frame);
+        self.uploads.recall();
         index
     }
 
     pub fn submit_direct(&mut self, descriptors: &Descriptors) -> SubmissionIndex {
         note_submit();
         self.draws_since_flush = 0;
-        self.staging_belt.finish();
-        let draw_encoder = std::mem::replace(
-            &mut self.command_encoder,
-            descriptors
-                .device
-                .create_command_encoder(&Default::default()),
-        );
-        let index = descriptors.queue.submit(Some(draw_encoder.finish()));
-        self.staging_belt.recall();
+        let commands = self
+            .uploads
+            .finish_before_draws(&descriptors.device, &mut self.command_encoder);
+        let index = descriptors.queue.submit(commands);
+        self.uploads.recall();
         index
     }
 

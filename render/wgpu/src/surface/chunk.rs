@@ -15,7 +15,7 @@ pub struct CommandRenderer<'encoder> {
     mask_state: MaskState,
     needs_stencil: bool,
     opaque_target: bool,
-    chunk_buffers: &'encoder super::buffers::ChunkBuffers,
+    chunk_vertices: Option<wgpu::BufferSlice<'encoder>>,
     parent_copy: Option<&'encoder wgpu::BindGroup>,
     pipeline: Option<&'encoder wgpu::RenderPipeline>,
     bind_group: Option<&'encoder wgpu::BindGroup>,
@@ -29,7 +29,7 @@ impl<'encoder> CommandRenderer<'encoder> {
     pub fn new(
         pipelines: &'encoder Pipelines,
         descriptors: &'encoder Descriptors,
-        chunk_buffers: &'encoder super::buffers::ChunkBuffers,
+        chunk_vertices: Option<wgpu::BufferSlice<'encoder>>,
         mask_state: MaskState,
         needs_stencil: bool,
         opaque_target: bool,
@@ -41,7 +41,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             descriptors,
             needs_stencil,
             opaque_target,
-            chunk_buffers,
+            chunk_vertices,
             parent_copy,
             pipeline: None,
             bind_group: None,
@@ -253,23 +253,27 @@ impl<'encoder> CommandRenderer<'encoder> {
         let quad = &self.descriptors.quad;
         let (vertex_buffer, index_buffer, index_format) = match &offsets.buffers {
             DrawBuffers::Quad => (
-                &quad.vertex_buffer,
+                quad.vertex_buffer.slice(..),
                 &quad.index_buffer,
                 wgpu::IndexFormat::Uint32,
             ),
             DrawBuffers::Chunk => (
-                &self.chunk_buffers.vertex_buffer,
+                self.chunk_vertices.expect("Chunk vertices were uploaded"),
                 &quad.index_buffer,
                 wgpu::IndexFormat::Uint32,
             ),
             DrawBuffers::Mesh(handle) => {
                 let mesh = as_mesh(handle);
-                (&mesh.vertex_buffer, &mesh.index_buffer, mesh.index_format)
+                (
+                    mesh.vertex_buffer.slice(..),
+                    &mesh.index_buffer,
+                    mesh.index_format,
+                )
             }
         };
         let (vertices, base_vertex) = if self.descriptors.base_vertex {
             let base_vertex = offsets.vertices.start / stride as u64;
-            (vertex_buffer.slice(..), base_vertex as i32)
+            (vertex_buffer, base_vertex as i32)
         } else {
             (vertex_buffer.slice(offsets.vertices.start..), 0)
         };

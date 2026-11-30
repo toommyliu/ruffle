@@ -1,3 +1,4 @@
+use crate::buffer_pool::FrameUploads;
 use crate::descriptors::{Descriptors, Quad};
 use crate::surface::{ChunkLists, DrawBatch};
 use crate::{PosUvVertex, Transforms};
@@ -7,9 +8,8 @@ use std::ops::Range;
 const MAX_TRANSFORMS_BYTES: u64 = 64 << 10;
 
 pub struct ChunkBuffers {
-    pub transforms: wgpu::Buffer,
-    pub vertex_buffer: wgpu::Buffer,
-    pub bind_group: wgpu::BindGroup,
+    transform_binding_size: u64,
+    transforms: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     /// One for each surface being drawn: a blend layer's surface is drawn
     /// while its parent's lists are in use.
     lists: Vec<ChunkLists>,
@@ -25,32 +25,10 @@ pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
 
 impl ChunkBuffers {
     pub fn new(descriptors: &Descriptors) -> Self {
-        let transforms = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: transforms_per_draw(&descriptors.limits) * size_of::<Transforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let vertex_buffer = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 1024,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = descriptors
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &descriptors.bind_layouts.transforms,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: transforms.as_entire_binding(),
-                }],
-            });
         Self {
-            transforms,
-            bind_group,
-            vertex_buffer,
+            transform_binding_size: transforms_per_draw(&descriptors.limits)
+                * size_of::<Transforms>() as u64,
+            transforms: None,
             lists: Vec::new(),
             batches: Vec::new(),
         }
@@ -91,7 +69,7 @@ impl ChunkBufferBuilder {
     }
     pub(super) fn transform_fits(&self, buffers: &ChunkBuffers, start: usize) -> bool {
         ((self.transforms.len() - start + 1) * size_of::<Transforms>()) as u64
-            <= buffers.transforms.size()
+            <= buffers.transform_binding_size
     }
 
     pub(super) fn add_transform(&mut self, start: usize, transform: Transform) -> u32 {
@@ -150,31 +128,59 @@ impl ChunkBufferBuilder {
             vertices,
         }
     }
-    pub(super) fn copy_to(
+    pub(super) fn upload<'a>(
         &self,
-        buffers: &mut ChunkBuffers,
-        device: &wgpu::Device,
-        transforms: std::ops::Range<usize>,
-        quads: std::ops::Range<usize>,
-        staging_belt: &mut wgpu::util::StagingBelt,
-        encoder: &mut wgpu::CommandEncoder,
+        buffers: &'a mut ChunkBuffers,
+        descriptors: &Descriptors,
+        transforms: Range<usize>,
+        quads: Range<usize>,
+        uploads: &mut FrameUploads,
+    ) -> (
+        &'a wgpu::BindGroup,
+        u32,
+        Option<crate::buffer_pool::UploadedRange>,
     ) {
-        super::write_buffer(
-            staging_belt,
-            encoder,
-            &buffers.transforms,
+        let vertices = (!quads.is_empty()).then(|| {
+            uploads.vertices(
+                &descriptors.device,
+                bytemuck::cast_slice(&self.quads[quads]),
+            )
+        });
+        let (buffer, offset) = uploads.write_range(
+            &descriptors.device,
             bytemuck::cast_slice(&self.transforms[transforms]),
+            descriptors
+                .limits
+                .min_uniform_buffer_offset_alignment
+                .into(),
+            buffers.transform_binding_size,
         );
-        let vertices = bytemuck::cast_slice(&self.quads[quads]);
-        if vertices.len() as u64 > buffers.vertex_buffer.size() {
-            buffers.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: create_debug_label!("Chunk vertices").as_deref(),
-                size: vertices.len() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        if buffers
+            .transforms
+            .as_ref()
+            .is_none_or(|(bound, _)| *bound != buffer)
+        {
+            let group = descriptors
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &descriptors.bind_layouts.transforms,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffer,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(buffers.transform_binding_size),
+                        }),
+                    }],
+                });
+            buffers.transforms = Some((buffer, group));
         }
-        super::write_buffer(staging_belt, encoder, &buffers.vertex_buffer, vertices);
+        (
+            &buffers.transforms.as_ref().unwrap().1,
+            offset as u32,
+            vertices,
+        )
     }
 }
 

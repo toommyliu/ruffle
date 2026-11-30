@@ -1,7 +1,7 @@
+use crate::buffer_pool::FrameUploads;
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::num::NonZeroU64;
 use std::{borrow::Cow, cell::Cell, sync::Arc};
 
 use indexmap::IndexMap;
@@ -13,12 +13,11 @@ use ruffle_render::pixel_bender::{
 };
 use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 use smallvec::{SmallVec, smallvec_inline};
-use wgpu::util::{DeviceExt, StagingBelt};
 use wgpu::{
-    BindGroupEntry, BindingResource, BlendComponent, BufferDescriptor, BufferUsages,
-    ColorTargetState, ColorWrites, CommandEncoder, PipelineLayout, RenderPipeline,
-    RenderPipelineDescriptor, SamplerBindingType, ShaderModuleDescriptor, TexelCopyTextureInfo,
-    TextureDescriptor, TextureFormat, TextureView, VertexState,
+    BindGroupEntry, BindingResource, BlendComponent, ColorTargetState, ColorWrites, CommandEncoder,
+    PipelineLayout, RenderPipeline, RenderPipelineDescriptor, SamplerBindingType,
+    ShaderModuleDescriptor, TexelCopyTextureInfo, TextureDescriptor, TextureFormat, TextureView,
+    VertexState,
 };
 
 use crate::filters::{FilterSource, VERTEX_BUFFERS_DESCRIPTION_FILTERS};
@@ -35,12 +34,8 @@ pub struct PixelBenderWgpuShader {
     vertex_shader: wgpu::ShaderModule,
     fragment_shader: wgpu::ShaderModule,
     shader: PixelBenderShader,
-    float_parameters_buffer: wgpu::Buffer,
-    float_parameters_buffer_size: u64,
-    int_parameters_buffer: wgpu::Buffer,
-    int_parameters_buffer_size: u64,
-    zeroed_out_of_range_mode: wgpu::Buffer,
-    staging_belt: RefCell<StagingBelt>,
+    float_parameters: RefCell<Vec<[f32; 4]>>,
+    int_parameters: RefCell<Vec<[i32; 4]>>,
 }
 
 impl PixelBenderWgpuShader {
@@ -201,34 +196,6 @@ impl PixelBenderWgpuShader {
         let shaders =
             naga_pixelbender::ShaderBuilder::build(&shader).expect("Failed to compile shader");
 
-        let float_label =
-            create_debug_label!("PixelBender float parameters buffer for {:?}", shader.name);
-
-        let float_parameters_buffer = descriptors.device.create_buffer(&BufferDescriptor {
-            label: float_label.as_deref(),
-            size: shaders.float_parameters_buffer_size,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let int_label =
-            create_debug_label!("PixelBender int parameters buffer for {:?}", shader.name);
-
-        let int_parameters_buffer = descriptors.device.create_buffer(&BufferDescriptor {
-            label: int_label.as_deref(),
-            size: shaders.int_parameters_buffer_size,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let zeroed_out_of_range_mode = descriptors.device.create_buffer(&BufferDescriptor {
-            label: create_debug_label!("PixelBender zeroed_out_of_range_mode parameter buffer")
-                .as_deref(),
-            size: shaders.int_parameters_buffer_size,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let vertex_shader = descriptors
             .device
             .create_shader_module(ShaderModuleDescriptor {
@@ -250,13 +217,14 @@ impl PixelBenderWgpuShader {
             shader,
             vertex_shader,
             fragment_shader,
-            float_parameters_buffer,
-            float_parameters_buffer_size: shaders.float_parameters_buffer_size,
-            int_parameters_buffer,
-            int_parameters_buffer_size: shaders.int_parameters_buffer_size,
-            zeroed_out_of_range_mode,
-            // FIXME - come up with a good chunk size
-            staging_belt: RefCell::new(StagingBelt::new(descriptors.device.clone(), 8)),
+            float_parameters: RefCell::new(vec![
+                [0.0; 4];
+                shaders.float_parameters_buffer_size as usize / 16
+            ]),
+            int_parameters: RefCell::new(vec![
+                [0; 4];
+                shaders.int_parameters_buffer_size as usize / 16
+            ]),
         }
     }
 }
@@ -357,74 +325,17 @@ pub(super) fn run_pixelbender_shader_impl(
     arguments: &[PixelBenderShaderArgument],
     target: &wgpu::Texture,
     render_command_encoder: &mut CommandEncoder,
+    uploads: &mut FrameUploads,
     color_attachment: Option<wgpu::RenderPassColorAttachment>,
     sample_count: u32,
     // FIXME - do we cover the whole source or the whole dest?
     source: &FilterSource,
 ) -> Result<(), BitmapError> {
     let compiled_shader = &as_cache_holder(&shader);
-    let mut staging_belt = compiled_shader.staging_belt.borrow_mut();
+    let mut floats = compiled_shader.float_parameters.borrow_mut();
+    let mut ints = compiled_shader.int_parameters.borrow_mut();
 
     let mut arguments = arguments.to_vec();
-
-    let mut bind_group_entries = vec![
-        BindGroupEntry {
-            binding: naga_pixelbender::SAMPLER_CLAMP_NEAREST,
-            resource: BindingResource::Sampler(&descriptors.bitmap_samplers.clamp_nearest),
-        },
-        BindGroupEntry {
-            binding: naga_pixelbender::SAMPLER_CLAMP_LINEAR,
-            resource: BindingResource::Sampler(&descriptors.bitmap_samplers.clamp_linear),
-        },
-        BindGroupEntry {
-            binding: naga_pixelbender::SAMPLER_CLAMP_BILINEAR,
-            // FIXME - create bilinear sampler
-            resource: BindingResource::Sampler(&descriptors.bitmap_samplers.clamp_linear),
-        },
-        BindGroupEntry {
-            binding: naga_pixelbender::SHADER_FLOAT_PARAMETERS_INDEX,
-            resource: BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &compiled_shader.float_parameters_buffer,
-                offset: 0,
-                size: Some(NonZeroU64::new(compiled_shader.float_parameters_buffer_size).unwrap()),
-            }),
-        },
-        BindGroupEntry {
-            binding: naga_pixelbender::SHADER_INT_PARAMETERS_INDEX,
-            resource: BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &compiled_shader.int_parameters_buffer,
-                offset: 0,
-                size: Some(NonZeroU64::new(compiled_shader.int_parameters_buffer_size).unwrap()),
-            }),
-        },
-        BindGroupEntry {
-            binding: naga_pixelbender::ZEROED_OUT_OF_RANGE_MODE_INDEX,
-            resource: BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &compiled_shader.zeroed_out_of_range_mode,
-                offset: 0,
-                size: Some(NonZeroU64::new(std::mem::size_of::<f32>() as u64 * 4).unwrap()),
-            }),
-        },
-    ];
-
-    let mut zeroed_out_of_range_mode_slice = staging_belt.write_buffer(
-        render_command_encoder,
-        &compiled_shader.zeroed_out_of_range_mode,
-        0,
-        NonZeroU64::new(std::mem::size_of::<f32>() as u64 * 4).unwrap(),
-    );
-
-    // This would ideally be a single f32, but web requires at least 16 bytes
-    zeroed_out_of_range_mode_slice.copy_from_slice(bytemuck::cast_slice(&[match mode {
-        // When a Shader is run via a ShaderJob, out-of-range texture sample coordinates
-        // seem to be clamped to the edge of the texture (despite what the docs describe)
-        ShaderMode::ShaderJob => [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-        // When a Shader is run through a ShaderFilter, out-of-range texture sample coordinates
-        // return transparent black (0.0, 0.0, 0.0, 0.0). This is easiest to observe with
-        // BitmapData.applyFilter when the BitmapData destination is larger than the source.
-        ShaderMode::Filter => [1.0f32, 1.0f32, 1.0f32, 1.0f32],
-    }]));
-    drop(zeroed_out_of_range_mode_slice);
 
     let mut texture_views: IndexMap<u8, TextureView> = Default::default();
 
@@ -519,15 +430,6 @@ pub(super) fn run_pixelbender_shader_impl(
                     Int([i32; 4]),
                 }
 
-                impl FloatOrInt {
-                    fn vec4_count(&self) -> usize {
-                        match self {
-                            FloatOrInt::Float(v) => v.len(),
-                            FloatOrInt::Int(_) => 1,
-                        }
-                    }
-                }
-
                 let value_vec = match value {
                     &mut PixelBenderType::TFloat(f1) => {
                         FloatOrInt::Float(smallvec_inline![[f1, 0.0, 0.0, 0.0]])
@@ -576,37 +478,54 @@ pub(super) fn run_pixelbender_shader_impl(
                     _ => unreachable!("Unimplemented value {value:?}"),
                 };
 
-                let num_vec4s = value_vec.vec4_count();
-                // Both float32 and int are 4 bytes
-                let component_size_bytes = 4;
-
-                let (buffer, vec4_count) = if matches!(value_vec, FloatOrInt::Float(_)) {
-                    let res = (&compiled_shader.float_parameters_buffer, float_offset);
-                    float_offset += num_vec4s;
-                    res
-                } else {
-                    let res = (&compiled_shader.int_parameters_buffer, int_offset);
-                    int_offset += num_vec4s;
-                    res
-                };
-
-                let mut buffer_slice = staging_belt.write_buffer(
-                    render_command_encoder,
-                    buffer,
-                    vec4_count as u64 * 4 * component_size_bytes,
-                    NonZeroU64::new(num_vec4s as u64 * 4 * component_size_bytes).unwrap(),
-                );
                 match value_vec {
                     FloatOrInt::Float(v) => {
-                        buffer_slice.copy_from_slice(bytemuck::cast_slice(&v));
+                        floats[float_offset..float_offset + v.len()].copy_from_slice(&v);
+                        float_offset += v.len();
                     }
                     FloatOrInt::Int(v) => {
-                        buffer_slice.copy_from_slice(bytemuck::cast_slice(&v));
+                        ints[int_offset] = v;
+                        int_offset += 1;
                     }
                 }
             }
         }
     }
+
+    let float_uniform = uploads.uniform(descriptors, bytemuck::cast_slice(&floats));
+    let int_uniform = uploads.uniform(descriptors, bytemuck::cast_slice(&ints));
+    let clamp = match mode {
+        ShaderMode::ShaderJob => 0.0f32,
+        ShaderMode::Filter => 1.0f32,
+    };
+    let mode_uniform = uploads.uniform(descriptors, bytemuck::bytes_of(&[clamp; 4]));
+    let mut bind_group_entries = vec![
+        BindGroupEntry {
+            binding: naga_pixelbender::SAMPLER_CLAMP_NEAREST,
+            resource: BindingResource::Sampler(&descriptors.bitmap_samplers.clamp_nearest),
+        },
+        BindGroupEntry {
+            binding: naga_pixelbender::SAMPLER_CLAMP_LINEAR,
+            resource: BindingResource::Sampler(&descriptors.bitmap_samplers.clamp_linear),
+        },
+        BindGroupEntry {
+            binding: naga_pixelbender::SAMPLER_CLAMP_BILINEAR,
+            // FIXME - create bilinear sampler
+            resource: BindingResource::Sampler(&descriptors.bitmap_samplers.clamp_linear),
+        },
+        BindGroupEntry {
+            binding: naga_pixelbender::SHADER_FLOAT_PARAMETERS_INDEX,
+            resource: float_uniform.binding(),
+        },
+        BindGroupEntry {
+            binding: naga_pixelbender::SHADER_INT_PARAMETERS_INDEX,
+            resource: int_uniform.binding(),
+        },
+        BindGroupEntry {
+            binding: naga_pixelbender::ZEROED_OUT_OF_RANGE_MODE_INDEX,
+            resource: mode_uniform.binding(),
+        },
+    ];
 
     // This needs to be a separate loop, so that we can get references into `texture_views`
     for input in &arguments {
@@ -636,15 +555,7 @@ pub(super) fn run_pixelbender_shader_impl(
             entries: &bind_group_entries,
         });
 
-    staging_belt.finish();
-
-    let vertices = descriptors
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: create_debug_label!("Filter vertices").as_deref(),
-            contents: bytemuck::cast_slice(&[source.vertices()]),
-            usage: BufferUsages::VERTEX,
-        });
+    let vertices = uploads.vertices(&descriptors.device, bytemuck::bytes_of(&source.vertices()));
 
     let pipeline = compiled_shader.get_pipeline(descriptors, sample_count, target.format());
 
@@ -658,16 +569,13 @@ pub(super) fn run_pixelbender_shader_impl(
     render_pass.set_bind_group(0, &bind_group, &[]);
     render_pass.set_pipeline(&pipeline);
 
-    render_pass.set_vertex_buffer(0, vertices.slice(..));
+    render_pass.set_vertex_buffer(0, vertices.slice());
     render_pass.set_index_buffer(
         descriptors.quad.index_buffer.slice(..),
         wgpu::IndexFormat::Uint32,
     );
 
     render_pass.draw_indexed(0..6, 0, 0..1);
-
-    // Note - we just drop the staging belt, instead of recalling it,
-    // since we're not going to use it again.
 
     Ok(())
 }

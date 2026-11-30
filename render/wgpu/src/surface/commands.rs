@@ -3,7 +3,7 @@ use super::mask::{MaskMode, MaskState};
 use super::target::PoolOrArcTexture;
 use crate::backend::RenderTargetMode;
 use crate::blend::{BlendType, ComplexBlend, DirectBlend};
-use crate::buffer_pool::TexturePool;
+use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::surface::Surface;
 use crate::surface::buffers::{
@@ -497,7 +497,7 @@ impl DrawBatch {
 pub fn chunk_blends<'encoder, 'global: 'encoder>(
     commands: CommandList,
     descriptors: &'encoder Descriptors,
-    staging_belt: &'encoder mut wgpu::util::StagingBelt,
+    uploads: &'encoder mut FrameUploads,
     chunk_buffers: &'encoder mut ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     meshes: &'encoder Vec<Mesh>,
@@ -509,7 +509,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
 ) -> ChunkLists {
     WgpuCommandHandler::new(
         descriptors,
-        staging_belt,
+        uploads,
         chunk_buffers,
         draw_encoder,
         meshes,
@@ -529,7 +529,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     height: u32,
     nearest_layer: LayerRef<'encoder>,
     meshes: &'encoder Vec<Mesh>,
-    staging_belt: &'encoder mut wgpu::util::StagingBelt,
+    uploads: &'encoder mut FrameUploads,
     chunk_buffers: &'encoder mut ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     texture_pool: &'encoder mut TexturePool,
@@ -552,7 +552,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     #[expect(clippy::too_many_arguments)]
     fn new(
         descriptors: &'encoder Descriptors,
-        staging_belt: &'encoder mut wgpu::util::StagingBelt,
+        uploads: &'encoder mut FrameUploads,
         chunk_buffers: &'encoder mut ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'encoder Vec<Mesh>,
@@ -576,7 +576,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             height,
             nearest_layer,
             meshes,
-            staging_belt,
+            uploads,
             chunk_buffers,
             draw_encoder,
             texture_pool,
@@ -1194,7 +1194,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             self.descriptors,
             self.meshes,
             commands,
-            self.staging_belt,
+            self.uploads,
             self.chunk_buffers,
             self.draw_encoder,
             LayerRef::None,
@@ -1203,7 +1203,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         target.ensure_cleared(self.draw_encoder);
         crate::backend::submit_if_too_many_passes(
             self.descriptors,
-            self.staging_belt,
+            self.uploads,
             self.draw_encoder.recorder,
         );
         let texture = Arc::new(target.take_color_texture());
@@ -1384,7 +1384,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.descriptors,
             self.meshes,
             commands,
-            self.staging_belt,
+            self.uploads,
             self.chunk_buffers,
             self.draw_encoder,
             target_layer,
@@ -1393,7 +1393,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         target.ensure_cleared(self.draw_encoder);
         crate::backend::submit_if_too_many_passes(
             self.descriptors,
-            self.staging_belt,
+            self.uploads,
             self.draw_encoder.recorder,
         );
 
@@ -1680,7 +1680,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.descriptors,
             self.meshes,
             maskee_commands,
-            self.staging_belt,
+            self.uploads,
             self.chunk_buffers,
             self.draw_encoder,
             LayerRef::None,
@@ -1695,7 +1695,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.descriptors,
             self.meshes,
             mask_commands,
-            self.staging_belt,
+            self.uploads,
             self.chunk_buffers,
             self.draw_encoder,
             LayerRef::None,
