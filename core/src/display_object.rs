@@ -119,6 +119,7 @@ pub struct BitmapCache {
 
     texture_width: u32,
     texture_height: u32,
+    requires_full_target: bool,
 
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
@@ -137,6 +138,14 @@ fn fits_texture(width: u32, height: u32, texture_width: u32, texture_height: u32
         && (texture <= 4 * used || texture <= 128 * 128)
 }
 
+fn acceptable_cache_size(width: u32, height: u32, swf_version: u8) -> bool {
+    if swf_version > 9 {
+        width < 8191 && height < 8191 && width * height < 16777215
+    } else {
+        width < 2880 && height < 2880
+    }
+}
+
 impl BitmapCache {
     /// Forcefully make this BitmapCache invalid and require regeneration.
     /// This should be used for changes that aren't automatically detected, such as children.
@@ -144,16 +153,26 @@ impl BitmapCache {
         // Setting the old transform to something invalid is a cheap way of making it invalid,
         // without reserving an extra field for.
         self.matrix_a = f32::NAN;
+        self.requires_full_target = false;
     }
 
-    fn is_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
+    fn is_dirty(
+        &self,
+        other: &Matrix,
+        source_width: u32,
+        source_height: u32,
+        region: Rectangle<i32>,
+    ) -> bool {
         self.matrix_a != other.a
             || self.matrix_b != other.b
             || self.matrix_c != other.c
             || self.matrix_d != other.d
             || self.source_width != source_width
             || self.source_height != source_height
-            || self.texture.value.borrow().is_none()
+            || self.draw_offset != Point::new(region.x_min, region.y_min)
+            || self.texture.value.borrow().as_ref().is_none_or(|bitmap| {
+                (bitmap.width, bitmap.height) != (region.width() as u32, region.height() as u32)
+            })
     }
 
     /// Clears any dirtiness and ensure there's an appropriately sized texture allocated
@@ -194,17 +213,10 @@ impl BitmapCache {
             current.height = actual_height;
             return;
         }
-        let acceptable_size = if swf_version > 9 {
-            let total = actual_width * actual_height;
-            actual_width < 8191 && actual_height < 8191 && total < 16777215
-        } else {
-            actual_width < 2880 && actual_height < 2880
-        };
-
         if renderer.is_offscreen_supported()
             && let Some(actual_width) = NonZero::new(actual_width)
             && let Some(actual_height) = NonZero::new(actual_height)
-            && acceptable_size
+            && acceptable_cache_size(actual_width.get(), actual_height.get(), swf_version)
         {
             let grew = self.texture.value.borrow().is_some()
                 && (actual_width.get() > self.texture_width
@@ -1091,8 +1103,9 @@ struct DrawCacheInfo {
     bitmap: BitmapInfo,
     dirty: bool,
     base_transform: Transform,
-    bounds: Rectangle<Twips>,
-    draw_offset: Point<i32>,
+    offset: Point<Twips>,
+    crop: swf::PointDelta<Twips>,
+    clipped: bool,
     filters: Vec<Filter>,
 }
 
@@ -1134,6 +1147,137 @@ fn lerp_matrix(from: &Matrix, to: &Matrix, alpha: f32) -> Matrix {
         matrix.d = sin * skew + cos * scale_y;
     }
     matrix
+}
+
+/// Extra source pixels needed on either side of a cropped filter target.
+fn add_filter_reach(reach: Point<i32>, filter: &Filter, view: &Matrix) -> Option<Point<i32>> {
+    let mut blur = match filter {
+        Filter::BlurFilter(blur) => blur.clone(),
+        Filter::GlowFilter(glow) => glow.inner_blur_filter(),
+        Filter::ColorMatrixFilter(_) => return Some(reach),
+        _ => return None,
+    };
+    // Include the linear samples used to shrink and grow wide blurs.
+    blur.scale(view.a, view.d);
+    let padding = |width: swf::Fixed16| {
+        (width.to_f64().max(1.0).ceil() as i32 + 4) * i32::from(blur.num_passes())
+    };
+    Some(Point::new(
+        reach.x.saturating_add(padding(blur.blur_x)),
+        reach.y.saturating_add(padding(blur.blur_y)),
+    ))
+}
+
+fn visible_cache_rect(
+    full: Rectangle<i32>,
+    origin: Point<Twips>,
+    view: Rectangle<Twips>,
+    reach: Point<i32>,
+) -> Rectangle<i32> {
+    // Pan in blocks so short movements reuse the cache. Each block also spans
+    // whole samples when the backend blurs at half or quarter size.
+    const BLOCK: i32 = 32;
+    let axis = |min: i32, max: i32, origin: Twips, lo: Twips, hi: Twips, pad: i32| {
+        let origin = origin.to_pixels();
+        let lo = ((lo.to_pixels() - origin).floor() as i32)
+            .saturating_sub(pad)
+            .clamp(min, max);
+        let hi = ((hi.to_pixels() - origin).ceil() as i32)
+            .saturating_add(pad)
+            .clamp(min, max);
+        if lo >= hi {
+            return (lo, lo);
+        }
+        let start = min + (lo - min).div_euclid(BLOCK) * BLOCK;
+        let end = min + (hi - min + BLOCK - 1).div_euclid(BLOCK) * BLOCK;
+        (start.clamp(min, max), end.clamp(min, max))
+    };
+    let (x_min, x_max) = axis(
+        full.x_min, full.x_max, origin.x, view.x_min, view.x_max, reach.x,
+    );
+    let (y_min, y_max) = axis(
+        full.y_min, full.y_max, origin.y, view.y_min, view.y_max, reach.y,
+    );
+    Rectangle {
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+    }
+}
+
+fn record_cache<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+    base_transform: &Transform,
+    offset: Point<Twips>,
+    scale9: Option<(DisplayObject<'gc>, Scale9)>,
+) -> CommandList {
+    let mut transform_stack = TransformStack::new();
+    transform_stack.push(&Transform {
+        color_transform: Default::default(),
+        matrix: Matrix {
+            tx: -offset.x,
+            ty: -offset.y,
+            ..base_transform.matrix
+        },
+        perspective_projection: base_transform.perspective_projection,
+        tz: Default::default(),
+    });
+    let mut offscreen_context = RenderContext {
+        renderer: context.renderer,
+        commands: CommandList::new(),
+        cache_draws: context.cache_draws,
+        gc_context: context.gc_context,
+        library: context.library,
+        ui: context.ui,
+        transform_stack: &mut transform_stack,
+        is_offscreen: true,
+        bitmap_cache: context.bitmap_cache,
+        stage: context.stage,
+        scale9,
+        interpolation: context.interpolation,
+        cache_root: context
+            .interpolation
+            .map(|_| cache_root_for(context.cache_root, this)),
+    };
+    this.render_self(&mut offscreen_context);
+    offscreen_context.commands
+}
+
+fn crop_cache_commands(commands: &mut CommandList, crop: swf::PointDelta<Twips>) -> bool {
+    use ruffle_render::commands::Command;
+    // Layers can have their own sampling coordinates. A blend shader can read
+    // the background anywhere in the full target.
+    if commands.commands.iter().any(|command| {
+        matches!(
+            command,
+            Command::Blend(..) | Command::RenderAlphaMask { .. } | Command::RenderStage3D { .. }
+        )
+    }) {
+        return false;
+    }
+    for command in &mut commands.commands {
+        let matrix = match command {
+            Command::RenderBitmap {
+                transform,
+                pixel_snapping,
+                ..
+            } => {
+                pixel_snapping.apply(&mut transform.matrix);
+                *pixel_snapping = PixelSnapping::Never;
+                &mut transform.matrix
+            }
+            Command::RenderShape { transform, .. } => &mut transform.matrix,
+            Command::DrawRect { matrix, .. }
+            | Command::DrawLine { matrix, .. }
+            | Command::DrawLineRect { matrix, .. } => matrix,
+            _ => continue,
+        };
+        matrix.tx -= crop.dx;
+        matrix.ty -= crop.dy;
+    }
+    true
 }
 
 pub fn render_base<'gc>(
@@ -1192,6 +1336,8 @@ pub fn render_base<'gc>(
         BitmapCacheMode::Draw if !options.apply_transform => false,
         _ => this.filters().iter().any(|filter| !filter.impotent()),
     };
+    let mut outside_stage = false;
+    let mut prepared_commands = None;
     let cache_info = if cached {
         let base_transform = context.transform_stack.transform();
         let view_matrix = match context.bitmap_cache {
@@ -1229,19 +1375,80 @@ pub fn render_base<'gc>(
                 filter.scale(view_matrix.a, view_matrix.d);
                 filter_rect = filter.calculate_dest_rect(filter_rect);
             }
-            let filter_rect = Rectangle {
+            let mut filter_rect = Rectangle {
                 x_min: filter_rect.x_min.to_pixels().floor() as i32,
                 x_max: filter_rect.x_max.to_pixels().ceil() as i32,
                 y_min: filter_rect.y_min.to_pixels().floor() as i32,
                 y_max: filter_rect.y_max.to_pixels().ceil() as i32,
             };
-            let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
+            let full = filter_rect;
+            let offset = Point::new(
+                bounds.x_min - base_transform.matrix.tx + Twips::from_pixels_i32(full.x_min),
+                bounds.y_min - base_transform.matrix.ty + Twips::from_pixels_i32(full.y_min),
+            );
+            let view = context.stage.view_bounds();
+            // Smaller caches can move across the stage without repainting.
+            if !context.is_offscreen
+                && (f64::from(filter_rect.width()) > view.width().to_pixels()
+                    || f64::from(filter_rect.height()) > view.height().to_pixels())
+                && base_transform.tz == 0.0
+                && base_transform.perspective_projection.is_none()
+                && acceptable_cache_size(
+                    filter_rect.width() as u32,
+                    filter_rect.height() as u32,
+                    this.swf_version(),
+                )
+                && context.renderer.should_crop_bitmap_cache(
+                    filter_rect.width() as u32,
+                    filter_rect.height() as u32,
+                )
+                && let Some(reach) = this
+                    .filters()
+                    .iter()
+                    .filter(|f| !f.impotent())
+                    .try_fold(Point::new(1, 1), |reach, filter| {
+                        add_filter_reach(reach, filter, &view_matrix)
+                    })
+            {
+                let mut origin = Point::new(bounds.x_min, bounds.y_min);
+                if let Some(scroll) = this.scroll_rect() {
+                    origin +=
+                        base_transform.matrix * swf::PointDelta::new(-scroll.x_min, -scroll.y_min);
+                }
+                filter_rect = visible_cache_rect(filter_rect, origin, view, reach);
+                outside_stage = filter_rect.width() == 0 || filter_rect.height() == 0;
+            }
+            let mut crop = swf::PointDelta::ZERO;
             let actual_width = filter_rect.width() as u32;
             let actual_height = filter_rect.height() as u32;
             let bitmap = match context.bitmap_cache {
+                _ if outside_stage => None,
                 BitmapCacheMode::Stage | BitmapCacheMode::StageFiltersOnly => {
-                    this.base().bitmap_cache_mut().and_then(|mut cache| {
-                        let dirty = cache.is_dirty(&base_transform.matrix, width, height);
+                    let base = this.base();
+                    base.bitmap_cache_mut().and_then(|mut cache| {
+                        if cache.requires_full_target {
+                            filter_rect = full;
+                        }
+                        let dirty =
+                            cache.is_dirty(&base_transform.matrix, width, height, filter_rect);
+                        if filter_rect != full {
+                            crop = swf::PointDelta::new(
+                                Twips::from_pixels_i32(filter_rect.x_min - full.x_min),
+                                Twips::from_pixels_i32(filter_rect.y_min - full.y_min),
+                            );
+                            if dirty {
+                                drop(cache);
+                                let mut commands =
+                                    record_cache(this, context, &base_transform, offset, scale9);
+                                cache = base.bitmap_cache_mut()?;
+                                if !crop_cache_commands(&mut commands, crop) {
+                                    cache.requires_full_target = true;
+                                    filter_rect = full;
+                                    crop = swf::PointDelta::ZERO;
+                                }
+                                prepared_commands = Some(commands);
+                            }
+                        }
                         if dirty {
                             cache.update(
                                 context.gc_context,
@@ -1249,9 +1456,9 @@ pub fn render_base<'gc>(
                                 base_transform.matrix,
                                 width,
                                 height,
-                                actual_width,
-                                actual_height,
-                                draw_offset,
+                                filter_rect.width() as u32,
+                                filter_rect.height() as u32,
+                                Point::new(filter_rect.x_min, filter_rect.y_min),
                                 this.swf_version(),
                                 exact_size,
                             );
@@ -1278,8 +1485,9 @@ pub fn render_base<'gc>(
                 bitmap,
                 dirty,
                 base_transform,
-                bounds,
-                draw_offset,
+                offset,
+                crop,
+                clipped: filter_rect != full,
                 filters: if dirty {
                     this.filters()
                         .iter()
@@ -1315,47 +1523,20 @@ pub fn render_base<'gc>(
 
     // We can't hold `cache` (which will hold `base`), so this is split up
     if let Some(cache_info) = cache_info {
-        // In order to render an object to a texture, we need to draw its entire bounds.
-        // Calculate the offset from tx/ty in order to accommodate any drawings that extend the bounds
-        // negatively
-        let offset_x = cache_info.bounds.x_min - cache_info.base_transform.matrix.tx
-            + Twips::from_pixels_i32(cache_info.draw_offset.x);
-        let offset_y = cache_info.bounds.y_min - cache_info.base_transform.matrix.ty
-            + Twips::from_pixels_i32(cache_info.draw_offset.y);
-
         if cache_info.dirty {
-            let mut transform_stack = TransformStack::new();
-            transform_stack.push(&Transform {
-                color_transform: Default::default(),
-                matrix: Matrix {
-                    tx: -offset_x,
-                    ty: -offset_y,
-                    ..cache_info.base_transform.matrix
-                },
-                perspective_projection: cache_info.base_transform.perspective_projection,
-                tz: Default::default(),
+            let commands = prepared_commands.unwrap_or_else(|| {
+                record_cache(
+                    this,
+                    context,
+                    &cache_info.base_transform,
+                    cache_info.offset,
+                    scale9,
+                )
             });
-            let mut offscreen_context = RenderContext {
-                renderer: context.renderer,
-                commands: CommandList::new(),
-                cache_draws: context.cache_draws,
-                gc_context: context.gc_context,
-                library: context.library,
-                ui: context.ui,
-                transform_stack: &mut transform_stack,
-                is_offscreen: true,
-                bitmap_cache: context.bitmap_cache,
-                stage: context.stage,
-                scale9,
-                interpolation: context.interpolation,
-                cache_root: context
-                    .interpolation
-                    .map(|_| cache_root_for(context.cache_root, this)),
-            };
-            this.render_self(&mut offscreen_context);
-            offscreen_context.cache_draws.push(BitmapCacheEntry {
+            context.cache_draws.push(BitmapCacheEntry {
+                clipped: cache_info.clipped,
                 handle: cache_info.bitmap.handle.clone(),
-                commands: offscreen_context.commands,
+                commands,
                 clear: this.opaque_background().unwrap_or_default(),
                 filters: cache_info.filters,
             });
@@ -1367,14 +1548,21 @@ pub fn render_base<'gc>(
             context,
             |context| {
                 let region = cache_info.bitmap.full_region();
+                let position = context.transform_stack.transform().matrix;
+                let mut matrix = Matrix::translate(
+                    position.tx + cache_info.offset.x,
+                    position.ty + cache_info.offset.y,
+                );
+                if cache_info.crop != swf::PointDelta::ZERO {
+                    // Snap in the full cache's coordinates, including ties either side of zero.
+                    PixelSnapping::Always.apply(&mut matrix);
+                    matrix.tx += cache_info.crop.dx;
+                    matrix.ty += cache_info.crop.dy;
+                }
                 context.commands.render_bitmap(
                     cache_info.bitmap.handle,
                     Transform {
-                        matrix: Matrix {
-                            tx: context.transform_stack.transform().matrix.tx + offset_x,
-                            ty: context.transform_stack.transform().matrix.ty + offset_y,
-                            ..Default::default()
-                        },
+                        matrix,
                         color_transform: cache_info.base_transform.color_transform,
                         perspective_projection: cache_info.base_transform.perspective_projection,
                         tz: cache_info.base_transform.tz,
@@ -1386,7 +1574,7 @@ pub fn render_base<'gc>(
             },
             &options,
         );
-    } else {
+    } else if !outside_stage {
         let masked_background = this.opaque_background().and_then(|background| {
             if context.bitmap_cache == BitmapCacheMode::StageFiltersOnly
                 && !cached

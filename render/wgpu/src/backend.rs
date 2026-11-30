@@ -856,7 +856,8 @@ struct CacheAtlas {
 
 impl CacheAtlas {
     fn try_add(&mut self, entry: BitmapCacheEntry) -> Result<(), BitmapCacheEntry> {
-        if entry.clear.a != 0
+        if entry.clipped
+            || entry.clear.a != 0
             || entry.commands.commands.iter().any(|command| {
                 matches!(
                     command,
@@ -1443,6 +1444,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 | Filter::BevelFilter(_)
                 | Filter::DisplacementMapFilter(_)
         )
+    }
+
+    fn should_crop_bitmap_cache(&self, width: u32, height: u32) -> bool {
+        // Atlas-sized caches use the atlas's filter passes and can translate without repainting.
+        width.max(height) > CACHE_ATLAS_SIZE - 2 * CACHE_ATLAS_GAP
     }
 
     fn is_offscreen_supported(&self) -> bool {

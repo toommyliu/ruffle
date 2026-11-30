@@ -124,6 +124,11 @@ fn main() {
 
     #[cfg(feature = "imgtests")]
     {
+        let clip_env = env.clone();
+        runner.with_additional_test(Trial::ignorable_test(
+            "cache_as_bitmap_clipped_glow",
+            move || clipped_glow(&clip_env),
+        ));
         let env = env.clone();
         runner.with_additional_test(Trial::ignorable_test(
             "memory_pressure_cached_masks",
@@ -138,6 +143,91 @@ fn main() {
     env.flush_gpu_with_timeout(std::time::Duration::from_secs(15));
 
     conclusion.exit()
+}
+
+#[cfg(feature = "imgtests")]
+fn clipped_glow(
+    env: &NativeEnvironment,
+) -> Result<libtest_mimic::Completion, libtest_mimic::Failed> {
+    use image::GenericImageView;
+    use libtest_mimic::Completion;
+    use ruffle_core::focus_tracker::TDisplayObject;
+    use ruffle_core::limits::ExecutionLimit;
+    use ruffle_core::tag_utils::SwfMovie;
+    use ruffle_core::{PlayerBuilder, StageAlign, StageScaleMode, swf};
+    use ruffle_test_framework::environment::Environment;
+
+    let mut reference = Vec::new();
+    for (width, height) in [(2048, 1536), (64, 40)] {
+        let Some((capture, renderer)) = env.create_renderer(width, height) else {
+            return Ok(Completion::ignored_with("No renderer available"));
+        };
+        let movie = SwfMovie::from_data(
+            include_bytes!("swfs/visual/simple_shapes/overlaps/test.swf"),
+            "file:///test.swf".to_string(),
+            None,
+            None,
+        )?;
+        let player = PlayerBuilder::new()
+            .with_boxed_renderer(renderer)
+            .with_viewport_dimensions(width, height, 1.0)
+            .with_scale_mode(StageScaleMode::NoScale, true)
+            .with_align(StageAlign::TOP | StageAlign::LEFT, true)
+            .with_movie(movie)
+            .build();
+        let mut player = player.lock().unwrap();
+        assert!(player.preload(&mut ExecutionLimit::none()));
+        player.run_frame();
+        player.mutate_with_update_context(|context| {
+            let root = context.stage.root_clip().unwrap();
+            let mut matrix = root.base().matrix();
+            matrix.a = 4.0;
+            matrix.d = 4.0;
+            matrix.ty = swf::Twips::from_pixels(-250.5);
+            root.set_matrix(matrix);
+            let filter = swf::Filter::GlowFilter(Box::new(swf::GlowFilter {
+                color: swf::Color::RED,
+                blur_x: swf::Fixed16::from_f32(16.0),
+                blur_y: swf::Fixed16::from_f32(16.0),
+                strength: swf::Fixed8::ONE,
+                flags: swf::GlowFilterFlags::from_passes(2)
+                    | swf::GlowFilterFlags::COMPOSITE_SOURCE,
+            }));
+            root.set_filters(Box::new([(&filter).into()]));
+        });
+        for (i, x) in [
+            -250.5, -251.5, -291.5, -325.5, -350.5, -445.5, -500.5, -1550.5, -250.5,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            player.mutate_with_update_context(|context| {
+                context
+                    .stage
+                    .root_clip()
+                    .unwrap()
+                    .set_x(swf::Twips::from_pixels(x));
+            });
+            player.render();
+            let image = capture
+                .capture(player.renderer_mut())
+                .view(0, 0, 64, 40)
+                .to_image();
+            if width == 2048 {
+                reference.push(image);
+            } else {
+                for (px, py, pixel) in image.enumerate_pixels() {
+                    assert_eq!(
+                        pixel,
+                        reference[i].get_pixel(px, py),
+                        "Glow at ({px}, {py}) with x={x}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(reference[0] != reference[1]);
+    Ok(Completion::Completed)
 }
 
 #[cfg(feature = "imgtests")]

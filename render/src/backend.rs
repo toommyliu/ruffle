@@ -19,6 +19,8 @@ use std::sync::Arc;
 use swf::{Color, Rectangle, Twips};
 
 pub struct BitmapCacheEntry {
+    /// The cache target clips commands that extend beyond its edges.
+    pub clipped: bool,
     pub handle: BitmapHandle,
     pub commands: CommandList,
     pub clear: Color,
@@ -75,6 +77,11 @@ pub trait RenderBackend: Any {
 
     fn is_filter_supported(&self, _filter: &Filter) -> bool {
         false
+    }
+
+    /// Whether a cache of this size should be cropped when it extends beyond the viewport.
+    fn should_crop_bitmap_cache(&self, _width: u32, _height: u32) -> bool {
+        self.is_offscreen_supported()
     }
 
     fn is_offscreen_supported(&self) -> bool {
