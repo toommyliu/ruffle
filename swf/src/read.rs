@@ -301,25 +301,92 @@ impl<'a, 'b> BitReader<'a, 'b> {
     }
 
     #[inline]
-    fn read_sbits_fixed8(&mut self, num_bits: u32) -> io::Result<Fixed8> {
-        self.read_sbits(num_bits)
-            .map(|n| Fixed8::from_bits(n as i16))
-    }
-
-    #[inline]
     fn read_sbits_twips(&mut self, num_bits: u32) -> io::Result<Twips> {
         self.read_sbits(num_bits).map(Twips::new)
-    }
-
-    #[inline]
-    fn read_fbits(&mut self, num_bits: u32) -> io::Result<Fixed16> {
-        self.read_sbits(num_bits).map(Fixed16::from_bits)
     }
 
     #[inline]
     fn reader(&mut self) -> &mut &'a [u8] {
         self.bits.byte_align();
         self.bits.reader().unwrap()
+    }
+}
+
+struct TransformBits<'a, 'b> {
+    input: &'b mut &'a [u8],
+    window: u64,
+    offset: u32,
+    valid: u32,
+}
+
+impl<'a, 'b> TransformBits<'a, 'b> {
+    fn new(input: &'b mut &'a [u8]) -> Self {
+        let mut reader = Self {
+            input,
+            window: 0,
+            offset: 0,
+            valid: 0,
+        };
+        reader.refill();
+        reader
+    }
+
+    fn refill(&mut self) {
+        *self.input = &self.input[(self.offset / 8) as usize..];
+        self.offset %= 8;
+        let bytes = if let Some(word) = self.input.first_chunk::<8>() {
+            self.valid = 64;
+            *word
+        } else {
+            let mut tail = [0; 8];
+            tail[..self.input.len()].copy_from_slice(self.input);
+            self.valid = self.input.len() as u32 * 8;
+            tail
+        };
+        self.window = u64::from_be_bytes(bytes);
+    }
+
+    #[inline]
+    fn unsigned(&mut self, width: u32) -> io::Result<u32> {
+        if width == 0 {
+            return Ok(0);
+        }
+        if self.offset + width > self.valid {
+            self.refill();
+            if self.offset + width > self.valid {
+                self.offset = self.valid;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+        }
+        let value = (self.window << self.offset) >> (64 - width);
+        self.offset += width;
+        Ok(value as u32)
+    }
+
+    #[inline]
+    fn signed(&mut self, width: u32) -> io::Result<i32> {
+        if width == 0 {
+            return Ok(0);
+        }
+        let shift = 32 - width;
+        Ok(((self.unsigned(width)? << shift) as i32) >> shift)
+    }
+
+    fn read_fbits(&mut self, width: u32) -> io::Result<Fixed16> {
+        self.signed(width).map(Fixed16::from_bits)
+    }
+
+    fn read_sbits_fixed8(&mut self, width: u32) -> io::Result<Fixed8> {
+        self.signed(width).map(|n| Fixed8::from_bits(n as i16))
+    }
+}
+
+impl Drop for TransformBits<'_, '_> {
+    fn drop(&mut self) {
+        *self.input = &self.input[self.offset.div_ceil(8) as usize..];
     }
 }
 
@@ -677,10 +744,10 @@ impl<'a> Reader<'a> {
     }
 
     fn read_color_transform(&mut self, has_alpha: bool) -> Result<ColorTransform> {
-        let mut bits = self.bits();
-        let has_add = bits.read_bit()?;
-        let has_mult = bits.read_bit()?;
-        let num_bits = bits.read_ubits_ct::<4>()?;
+        let mut bits = TransformBits::new(&mut self.input);
+        let has_add = bits.unsigned(1)? != 0;
+        let has_mult = bits.unsigned(1)? != 0;
+        let num_bits = bits.unsigned(4)?;
         let mut color_transform = ColorTransform::default();
         if has_mult {
             color_transform.r_multiply = bits.read_sbits_fixed8(num_bits)?;
@@ -691,35 +758,35 @@ impl<'a> Reader<'a> {
             }
         }
         if has_add {
-            color_transform.r_add = bits.read_sbits(num_bits)? as i16;
-            color_transform.g_add = bits.read_sbits(num_bits)? as i16;
-            color_transform.b_add = bits.read_sbits(num_bits)? as i16;
+            color_transform.r_add = bits.signed(num_bits)? as i16;
+            color_transform.g_add = bits.signed(num_bits)? as i16;
+            color_transform.b_add = bits.signed(num_bits)? as i16;
             if has_alpha {
-                color_transform.a_add = bits.read_sbits(num_bits)? as i16;
+                color_transform.a_add = bits.signed(num_bits)? as i16;
             }
         }
         Ok(color_transform)
     }
 
     fn read_matrix(&mut self) -> Result<Matrix> {
-        let mut bits = self.bits();
+        let mut bits = TransformBits::new(&mut self.input);
         let mut m = Matrix::IDENTITY;
         // Scale
-        if bits.read_bit()? {
-            let num_bits = bits.read_ubits_ct::<5>()?;
+        if bits.unsigned(1)? != 0 {
+            let num_bits = bits.unsigned(5)?;
             m.a = bits.read_fbits(num_bits)?;
             m.d = bits.read_fbits(num_bits)?;
         }
         // Rotate/Skew
-        if bits.read_bit()? {
-            let num_bits = bits.read_ubits_ct::<5>()?;
+        if bits.unsigned(1)? != 0 {
+            let num_bits = bits.unsigned(5)?;
             m.b = bits.read_fbits(num_bits)?;
             m.c = bits.read_fbits(num_bits)?;
         }
         // Translate (always present)
-        let num_bits = bits.read_ubits_ct::<5>()?;
-        m.tx = bits.read_sbits_twips(num_bits)?;
-        m.ty = bits.read_sbits_twips(num_bits)?;
+        let num_bits = bits.unsigned(5)?;
+        m.tx = Twips::new(bits.signed(num_bits)?);
+        m.ty = Twips::new(bits.signed(num_bits)?);
         Ok(m)
     }
 
@@ -2833,23 +2900,52 @@ pub mod tests {
     #[test]
     fn read_fbits() {
         assert_eq!(
-            Reader::new(&[0][..], 1).bits().read_fbits(5).unwrap(),
+            TransformBits::new(&mut &[0][..]).read_fbits(5).unwrap(),
             Fixed16::ZERO
         );
         assert_eq!(
-            Reader::new(&[0b01000000, 0b00000000, 0b0_0000000][..], 1)
-                .bits()
+            TransformBits::new(&mut &[0b01000000, 0b00000000, 0b0_0000000][..])
                 .read_fbits(17)
                 .unwrap(),
             Fixed16::from_f32(0.5)
         );
         assert_eq!(
-            Reader::new(&[0b10000000, 0b00000000][..], 1)
-                .bits()
+            TransformBits::new(&mut &[0b10000000, 0b00000000][..])
                 .read_fbits(16)
                 .unwrap(),
             Fixed16::from_f32(-0.5)
         );
+    }
+
+    #[test]
+    fn transform_fields_match_bitstream_reader() {
+        let bytes = [
+            0x83, 0xff, 0x70, 0, 0x42, 0x55, 0xaa, 0xcc, 0x37, 0x10, 0xff, 0x80, 0, 0, 1, 0xff,
+        ];
+        for end in 0..=bytes.len() {
+            for width in 0..=31 {
+                for offset in 0..8 {
+                    let mut expected = &bytes[..end];
+                    let mut actual = expected;
+                    {
+                        let mut old = BitReader::new(&mut expected);
+                        let mut new = TransformBits::new(&mut actual);
+                        let prefix = old.read_ubits(offset).map_err(|e| e.kind());
+                        assert_eq!(new.unsigned(offset).map_err(|e| e.kind()), prefix);
+                        if prefix.is_ok() {
+                            for _ in 0..8 {
+                                let field = old.read_sbits(width).map_err(|e| e.kind());
+                                assert_eq!(new.signed(width).map_err(|e| e.kind()), field);
+                                if field.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
     }
 
     #[test]
