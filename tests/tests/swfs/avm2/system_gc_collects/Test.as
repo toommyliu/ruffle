@@ -26,11 +26,15 @@ package {
 				for (var i:int = 0; i < 100; i++) {
 					cache[{i: i}] = i;
 				}
+				cache[this] = true;
 				trace("entries: " + count());
 				System.gc();
 			} else if (frames == 11) {
+				trace("collection pending: " + (count() > 1));
+			} else if (frames == 40) {
 				removeEventListener(Event.ENTER_FRAME, onEnterFrame);
-				trace("entries on the next frame: " + count());
+				trace("entries after collection: " + count());
+				trace("kept live key: " + cache[this]);
 			}
 		}
 	}

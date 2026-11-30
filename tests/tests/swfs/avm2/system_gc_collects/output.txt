@@ -1,2 +1,4 @@
-entries: 100
-entries on the next frame: 0
+entries: 101
+collection pending: true
+entries after collection: 1
+kept live key: true

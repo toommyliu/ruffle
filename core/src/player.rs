@@ -334,11 +334,11 @@ impl GcPacing {
 /// Nothing else may drive the arena: every sweep has to be preceded by the
 /// finalization here, which alone keeps alive what the movie libraries and
 /// the values of weak dictionary keys hold.
-fn collect_garbage(arena: &mut GcArena, pacing: &mut GcPacing, full: bool) {
+fn collect_garbage(arena: &mut GcArena, pacing: &mut GcPacing, full: bool) -> bool {
     loop {
         if arena.collection_phase() == CollectionPhase::Sweeping {
             pacing.sweep(arena, full);
-            return;
+            return arena.collection_phase() == CollectionPhase::Sleeping;
         }
         let marked = if full {
             arena.finish_marking()
@@ -346,7 +346,7 @@ fn collect_garbage(arena: &mut GcArena, pacing: &mut GcPacing, full: bool) {
             arena.mark_debt()
         };
         let Some(marked) = marked else {
-            return;
+            return false;
         };
         let settled = marked.finalize(|fc, root| {
             // Finalizing only ever drops pointers, so it needs no write
@@ -413,6 +413,7 @@ pub struct Player {
     gc_requested: bool,
     last_requested_gc: Option<Instant>,
     gc_pacing: GcPacing,
+    requested_gc_cycles: u8,
 
     renderer: Box<dyn RenderBackend>,
     audio: Box<dyn AudioBackend>,
@@ -2146,7 +2147,20 @@ impl Player {
                 .is_none_or(|at| at.elapsed() >= MIN_REQUESTED_GC_INTERVAL)
         {
             self.last_requested_gc = Some(Instant::now());
-            self.collect_garbage();
+            // An ongoing cycle can retain objects marked before the request.
+            self.requested_gc_cycles = 1 + u8::from(
+                self.gc_arena.borrow().collection_phase() != CollectionPhase::Sleeping,
+            );
+        }
+        if self.requested_gc_cycles > 0 {
+            {
+                let arena = self.gc_arena.borrow();
+                let metrics = arena.metrics();
+                let budget = (metrics.total_gc_count() as f64 / 4.0).max(1.0);
+                metrics.adjust_debt((budget - metrics.allocation_debt()).max(0.0));
+            }
+            self.collect_gc_step();
+            self.unregister_freed_sounds();
         }
 
         let frame_time = self.frame_time(750_000_000.0);
@@ -2618,14 +2632,21 @@ impl Player {
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
-        collect_garbage(&mut self.gc_arena.borrow_mut(), &mut self.gc_pacing, false);
+        self.collect_gc_step();
         self.unregister_freed_sounds();
 
         rval
     }
 
+    fn collect_gc_step(&mut self) {
+        if collect_garbage(&mut self.gc_arena.borrow_mut(), &mut self.gc_pacing, false) {
+            self.requested_gc_cycles = self.requested_gc_cycles.saturating_sub(1);
+        }
+    }
+
     pub fn collect_garbage(&mut self) {
         collect_all_garbage(&mut self.gc_arena.borrow_mut(), &mut self.gc_pacing);
+        self.requested_gc_cycles = 0;
         self.unregister_freed_sounds();
     }
 
@@ -2739,7 +2760,7 @@ impl Player {
                 ExternalValue::Null
             }
         });
-        collect_garbage(&mut self.gc_arena.borrow_mut(), &mut self.gc_pacing, false);
+        self.collect_gc_step();
         result
     }
 
@@ -3341,6 +3362,7 @@ impl PlayerBuilder {
                 gc_requested: false,
                 last_requested_gc: None,
                 gc_pacing: GcPacing::default(),
+                requested_gc_cycles: 0,
                 self_reference: self_ref.clone(),
                 load_behavior: self.load_behavior,
                 spoofed_url: self.spoofed_url.clone(),
