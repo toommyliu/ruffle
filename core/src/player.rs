@@ -63,6 +63,7 @@ use enumset::EnumSet;
 use fnv::FnvHashSet;
 use gc_arena::arena::CollectionPhase;
 use gc_arena::lock::GcRefLock;
+use gc_arena::metrics::Pacing;
 use gc_arena::{Collect, DynamicRootSet, Mutation, Rootable};
 use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
@@ -304,17 +305,39 @@ type GcArena = gc_arena::Arena<Rootable![GcRoot<'_>]>;
 
 const MIN_REQUESTED_GC_INTERVAL: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
+struct GcPacing {
+    freed_this_cycle: usize,
+    debt_per_second: f64,
+}
+
+impl GcPacing {
+    fn sweep(&mut self, arena: &mut GcArena, full: bool) {
+        let before = arena.metrics().total_gc_count();
+        if full {
+            arena.finish_cycle();
+        } else {
+            arena.cycle_debt();
+        }
+        let remaining = arena.metrics().total_gc_count();
+        self.freed_this_cycle += before - remaining;
+        if arena.collection_phase() == CollectionPhase::Sleeping {
+            let freed = std::mem::take(&mut self.freed_this_cycle);
+            let pacing = Pacing::DEFAULT;
+            let cycle_cost =
+                pacing.sleep_factor + pacing.mark_factor + pacing.trace_factor + pacing.keep_factor;
+            self.debt_per_second = freed.min(remaining) as f64 * cycle_cost / 10.0;
+        }
+    }
+}
+
 /// Nothing else may drive the arena: every sweep has to be preceded by the
 /// finalization here, which alone keeps alive what the movie libraries and
 /// the values of weak dictionary keys hold.
-fn collect_garbage(arena: &mut GcArena, full: bool) {
+fn collect_garbage(arena: &mut GcArena, pacing: &mut GcPacing, full: bool) {
     loop {
         if arena.collection_phase() == CollectionPhase::Sweeping {
-            if full {
-                arena.finish_cycle();
-            } else {
-                arena.cycle_debt();
-            }
+            pacing.sweep(arena, full);
             return;
         }
         let marked = if full {
@@ -347,11 +370,11 @@ fn collect_garbage(arena: &mut GcArena, full: bool) {
 
 /// A cycle already underway keeps what it marked before it became garbage,
 /// so that cycle is finished before a new one.
-fn collect_all_garbage(arena: &mut GcArena) {
+fn collect_all_garbage(arena: &mut GcArena, pacing: &mut GcPacing) {
     if arena.collection_phase() != CollectionPhase::Sleeping {
-        collect_garbage(arena, true);
+        collect_garbage(arena, pacing, true);
     }
-    collect_garbage(arena, true);
+    collect_garbage(arena, pacing, true);
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -389,6 +412,7 @@ pub struct Player {
     memory_pressure: bool,
     gc_requested: bool,
     last_requested_gc: Option<Instant>,
+    gc_pacing: GcPacing,
 
     renderer: Box<dyn RenderBackend>,
     audio: Box<dyn AudioBackend>,
@@ -2122,8 +2146,7 @@ impl Player {
                 .is_none_or(|at| at.elapsed() >= MIN_REQUESTED_GC_INTERVAL)
         {
             self.last_requested_gc = Some(Instant::now());
-            collect_all_garbage(&mut self.gc_arena.borrow_mut());
-            self.unregister_freed_sounds();
+            self.collect_garbage();
         }
 
         let frame_time = self.frame_time(750_000_000.0);
@@ -2145,6 +2168,12 @@ impl Player {
             return;
         }
 
+        if self.gc_pacing.debt_per_second > 0.0 {
+            self.gc_arena
+                .borrow()
+                .metrics()
+                .adjust_debt(self.gc_pacing.debt_per_second / self.frame_rate.max(1.0));
+        }
         self.frames_run += 1;
         self.update(|context| {
             // TODO: Is this order correct?
@@ -2589,14 +2618,14 @@ impl Player {
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
-        collect_garbage(&mut self.gc_arena.borrow_mut(), false);
+        collect_garbage(&mut self.gc_arena.borrow_mut(), &mut self.gc_pacing, false);
         self.unregister_freed_sounds();
 
         rval
     }
 
     pub fn collect_garbage(&mut self) {
-        collect_garbage(&mut self.gc_arena.borrow_mut(), true);
+        collect_all_garbage(&mut self.gc_arena.borrow_mut(), &mut self.gc_pacing);
         self.unregister_freed_sounds();
     }
 
@@ -2710,7 +2739,7 @@ impl Player {
                 ExternalValue::Null
             }
         });
-        collect_garbage(&mut self.gc_arena.borrow_mut(), false);
+        collect_garbage(&mut self.gc_arena.borrow_mut(), &mut self.gc_pacing, false);
         result
     }
 
@@ -3311,6 +3340,7 @@ impl PlayerBuilder {
                 memory_pressure: false,
                 gc_requested: false,
                 last_requested_gc: None,
+                gc_pacing: GcPacing::default(),
                 self_reference: self_ref.clone(),
                 load_behavior: self.load_behavior,
                 spoofed_url: self.spoofed_url.clone(),
