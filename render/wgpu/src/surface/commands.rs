@@ -887,6 +887,12 @@ const BATCH_TILE_SIZE: u32 = 16;
 /// were half of all splits in AQW and saved no passes measurably.
 const MIN_SPLIT_GAIN: u16 = 8;
 
+fn shrink_to_last_use<T>(vec: &mut Vec<T>, used: usize) {
+    if vec.capacity() > 2 * used {
+        vec.shrink_to(used);
+    }
+}
+
 /// A draw goes one level above every earlier draw it overlaps if it reads
 /// what's below, and at the highest of their levels otherwise. Emitting the
 /// draws level by level then renders the same image as drawing them in order.
@@ -1320,6 +1326,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     regions: mem::take(&mut level.copies),
                 });
             }
+            let level_len = level.items.len();
             for item in level.items.drain(..) {
                 match item {
                     BatchItem::Draw(draw) => self.push_pending(draw),
@@ -1329,6 +1336,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     }
                     BatchItem::Masked(mut items) => {
                         self.needs_stencil = true;
+                        let masked_len = items.len();
                         for item in items.drain(..) {
                             match item {
                                 MaskedItem::Draw(draw) => self.push_pending(draw),
@@ -1348,11 +1356,14 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                                 }
                             }
                         }
+                        shrink_to_last_use(&mut items, masked_len);
                         self.batch.spare_masked.push(items);
                     }
                 }
             }
+            shrink_to_last_use(&mut level.items, level_len);
         }
+        levels.truncate(used);
         self.batch.return_levels(levels);
     }
 
