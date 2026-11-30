@@ -9,7 +9,9 @@ use crate::display_object::avm1_button::Avm1Button;
 use crate::display_object::loader_display::LoaderDisplay;
 use crate::display_object::movie_clip::MovieClip;
 use crate::display_object::stage::Stage;
-use crate::display_object::{Depth, DisplayObject, TDisplayObject, TInteractiveObject};
+use crate::display_object::{
+    Depth, DisplayObject, InstanceName, TDisplayObject, TInteractiveObject,
+};
 use crate::focus_tracker::TabOrder;
 use crate::string::WStr;
 use crate::tag_utils::SwfMovie;
@@ -751,7 +753,7 @@ impl<'gc> ChildContainer<'gc> {
                     "Parent must be removed *after* calling `remove_child_from_render_list`",
                 );
                 if child.has_explicit_name()
-                    && let Some(name) = child.name()
+                    && let Some(name) = child.avm_name(context.gc())
                     && let Some(parent_obj) = parent.object2()
                     && child.movie().is_action_script_3()
                 {
@@ -889,42 +891,42 @@ impl<'gc> ChildContainer<'gc> {
     /// If multiple children with the same name exist, the one that occurs
     /// first in the render list wins.
     fn get_name(&self, name: &WStr, case_sensitive: bool) -> Option<DisplayObject<'gc>> {
-        if self.has_pending_removals {
-            // Find matching children by searching the depth list
-            let mut matching_render_children = if case_sensitive {
-                self.depth_list
-                    .iter()
-                    .filter(|(_, child)| child.name().is_some_and(|n| n == name))
-                    .collect::<Vec<_>>()
-            } else {
-                self.depth_list
-                    .iter()
-                    .filter(|(_, child)| child.name().is_some_and(|n| n.eq_ignore_case(name)))
-                    .collect::<Vec<_>>()
-            };
-
-            // Sort so we can get the lowest depth child
-            matching_render_children.sort_by_key(|&(depth, _child)| *depth);
-
-            // First child will have the lowest depth
-            matching_render_children
-                .first()
-                .map(|&(_depth, child)| child)
-                .copied()
-        } else {
-            // TODO: Make a HashMap from name -> child?
-            // But need to handle conflicting names (lowest in depth order takes priority).
+        let equals = |a: &WStr, b: &WStr| {
             if case_sensitive {
-                self.render_list
-                    .iter()
-                    .copied()
-                    .find(|child| child.name().is_some_and(|n| n == name))
+                a == b
             } else {
-                self.render_list
-                    .iter()
-                    .copied()
-                    .find(|child| child.name().is_some_and(|n| n.eq_ignore_case(name)))
+                a.eq_ignore_case(b)
             }
+        };
+        let instance_number = std::cell::LazyCell::new(|| {
+            let prefix = WStr::from_units(b"instance");
+            if name.len() <= prefix.len() || !equals(&name[..prefix.len()], prefix) {
+                return None;
+            }
+            let suffix = &name[prefix.len()..];
+            if suffix.starts_with(b'+')
+                || suffix.starts_with(WStr::from_units(b"-0"))
+                || (suffix.len() > 1 && suffix.starts_with(b'0'))
+            {
+                return None;
+            }
+            suffix.parse::<i32>().ok()
+        });
+        let matches = |child: DisplayObject<'gc>| match child.base().name.get() {
+            InstanceName::String(child_name) => equals(&child_name, name),
+            InstanceName::Generated(id) => *instance_number == Some(id),
+            InstanceName::Unassigned => false,
+        };
+        if self.has_pending_removals {
+            self.depth_list
+                .values()
+                .copied()
+                .find(|child| matches(*child))
+        } else {
+            self.render_list
+                .iter()
+                .copied()
+                .find(|child| matches(*child))
         }
     }
 

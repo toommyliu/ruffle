@@ -10,7 +10,7 @@ use crate::context::{BitmapCacheMode, RenderContext, UpdateContext};
 use crate::drawing::Drawing;
 use crate::expiring::{Expiring, ExpiringValues};
 use crate::prelude::*;
-use crate::string::{AvmString, WString};
+use crate::string::{AvmString, WStr, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
 use crate::vminterface::Instantiator;
@@ -23,6 +23,7 @@ use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 use ruffle_render::scale9::Scale9;
 use ruffle_render::transform::{Transform, TransformStack};
+use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -313,6 +314,26 @@ pub enum RenderMask<'gc> {
     Alpha(DisplayObject<'gc>),
 }
 
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+enum InstanceName<'gc> {
+    Unassigned,
+    Generated(i32),
+    String(AvmString<'gc>),
+}
+
+impl<'gc> InstanceName<'gc> {
+    fn text(self) -> Option<Cow<'gc, WStr>> {
+        match self {
+            Self::Unassigned => None,
+            Self::Generated(id) => Some(Cow::Owned(WString::from_utf8_owned(format!(
+                "instance{id}"
+            )))),
+            Self::String(name) => Some(Cow::Borrowed(name.as_wstr())),
+        }
+    }
+}
+
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
 // Ensure this always has the same alignment as its subclasses (needed for `Gc` casts).
@@ -324,7 +345,7 @@ pub struct DisplayObjectBase<'gc> {
     place_frame: Cell<u16>,
     depth: Cell<Depth>,
     ratio: Cell<u16>,
-    name: Lock<Option<AvmString<'gc>>>,
+    name: Lock<InstanceName<'gc>>,
     clip_depth: Cell<Depth>,
 
     // The transform of this display object.
@@ -382,7 +403,7 @@ impl Default for DisplayObjectBase<'_> {
             place_frame: Default::default(),
             depth: Default::default(),
             ratio: Default::default(),
-            name: Lock::new(None),
+            name: Lock::new(InstanceName::Unassigned),
             clip_depth: Default::default(),
             matrix: Default::default(),
             color_transform: Default::default(),
@@ -742,12 +763,8 @@ impl<'gc> DisplayObjectBase<'gc> {
         changed
     }
 
-    fn name(&self) -> Option<AvmString<'gc>> {
-        self.name.get()
-    }
-
-    fn set_name(this: &Write<Self>, name: AvmString<'gc>) {
-        unlock!(this, Self, name).set(Some(name));
+    fn set_name(this: &Write<Self>, name: InstanceName<'gc>) {
+        unlock!(this, Self, name).set(name);
     }
 
     fn filters(&self) -> Ref<'_, [Filter]> {
@@ -2191,13 +2208,27 @@ pub trait TDisplayObject<'gc>:
     }
 
     #[no_dynamic]
-    fn name(self) -> Option<AvmString<'gc>> {
-        self.base().name()
+    fn name(self) -> Option<Cow<'gc, WStr>> {
+        self.base().name.get().text()
+    }
+
+    #[no_dynamic]
+    fn avm_name(self, mc: &Mutation<'gc>) -> Option<AvmString<'gc>> {
+        let base = self.base();
+        match base.name.get() {
+            InstanceName::Unassigned => None,
+            InstanceName::String(name) => Some(name),
+            generated => {
+                let name = AvmString::new(mc, generated.text()?.into_owned());
+                DisplayObjectBase::set_name(Gc::write(mc, base), InstanceName::String(name));
+                Some(name)
+            }
+        }
     }
 
     #[no_dynamic]
     fn set_name(self, mc: &Mutation<'gc>, name: AvmString<'gc>) {
-        DisplayObjectBase::set_name(Gc::write(mc, self.base()), name)
+        DisplayObjectBase::set_name(Gc::write(mc, self.base()), InstanceName::String(name))
     }
 
     fn filters(self) -> Ref<'gc, [Filter]> {
@@ -2859,7 +2890,7 @@ pub trait TDisplayObject<'gc>:
             let parent = Avm2Value::from(parent);
 
             if let Some(child) = self.object2()
-                && let Some(name) = self.name()
+                && let Some(name) = self.avm_name(context.gc())
             {
                 let domain = context
                     .library
@@ -3338,9 +3369,12 @@ pub trait TDisplayObject<'gc>:
     /// Assigns a default instance name `instanceN` to this object.
     #[no_dynamic]
     fn set_default_instance_name(self, context: &mut UpdateContext<'gc>) {
-        if self.base().name().is_none() {
-            let name = format!("instance{}", *context.instance_counter);
-            self.set_name(context.gc(), AvmString::new_utf8(context.gc(), name));
+        let base = self.base();
+        if matches!(base.name.get(), InstanceName::Unassigned) {
+            DisplayObjectBase::set_name(
+                Gc::write(context.gc(), base),
+                InstanceName::Generated(*context.instance_counter),
+            );
             *context.instance_counter = context.instance_counter.wrapping_add(1);
         }
     }

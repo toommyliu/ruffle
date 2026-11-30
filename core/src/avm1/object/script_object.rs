@@ -860,7 +860,7 @@ impl<'gc> Object<'gc> {
 
         // Then display object keys.
         if let Some(dobj) = read.native.as_display_object() {
-            stage_object::enumerate_keys(dobj, &mut out_keys);
+            stage_object::enumerate_keys(dobj, &mut out_keys, activation.gc());
         }
 
         out_keys

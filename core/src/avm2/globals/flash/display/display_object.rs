@@ -557,14 +557,14 @@ pub fn set_rotation<'gc>(
 
 /// Implements `name`'s getter.
 pub fn get_name<'gc>(
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
     if let Some(dobj) = this.as_display_object() {
-        if let Some(name) = dobj.name() {
+        if let Some(name) = dobj.avm_name(activation.gc()) {
             return Ok(name.into());
         } else {
             // The `Stage` is the only DisplayObject that can be accessed in

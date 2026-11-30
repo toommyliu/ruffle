@@ -1653,7 +1653,7 @@ impl<'gc> MovieClip<'gc> {
                 .get(&self.0.current_frame())
                 .map(|(_start, end)| *end), // Yes, this is correct, at least for AVM1.
             "[{:?}] Gotos must start from the correct tag position for frame {}",
-            self.base().name,
+            self.name(),
             self.0.current_frame()
         );
     }
@@ -1680,7 +1680,7 @@ impl<'gc> MovieClip<'gc> {
                 Some(self.0.tag_stream_pos.get()),
                 tag_frame_end,
                 "[{:?}] Gotos must end at the correct tag position for frame {}",
-                self.base().name,
+                self.name(),
                 self.0.current_frame()
             );
         } else {

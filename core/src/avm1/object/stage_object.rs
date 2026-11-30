@@ -124,7 +124,11 @@ pub fn has_display_object_property<'gc>(
     false
 }
 
-pub fn enumerate_keys<'gc>(dobj: DisplayObject<'gc>, keys: &mut Vec<AvmString<'gc>>) {
+pub fn enumerate_keys<'gc>(
+    dobj: DisplayObject<'gc>,
+    keys: &mut Vec<AvmString<'gc>>,
+    mc: &gc_arena::Mutation<'gc>,
+) {
     // Keys from the underlying object are listed first, followed by
     // child display objects in order from highest depth to lowest depth.
     if let Some(ctr) = dobj.as_container() {
@@ -132,7 +136,7 @@ pub fn enumerate_keys<'gc>(dobj: DisplayObject<'gc>, keys: &mut Vec<AvmString<'g
         for child in ctr.iter_render_list().rev() {
             // All named DOs are included in the list, even if they're not
             // accessible by AVM1 code (e.g. `MorphShape`)
-            if let Some(name) = child.name() {
+            if let Some(name) = child.avm_name(mc) {
                 keys.push(name);
             }
         }
@@ -515,7 +519,9 @@ fn frames_loaded<'gc>(
 }
 
 fn name<'gc>(activation: &mut Activation<'_, 'gc>, this: DisplayObject<'gc>) -> Value<'gc> {
-    this.name().unwrap_or_else(|| istr!("")).into()
+    this.avm_name(activation.gc())
+        .unwrap_or_else(|| istr!(""))
+        .into()
 }
 
 fn set_name<'gc>(
