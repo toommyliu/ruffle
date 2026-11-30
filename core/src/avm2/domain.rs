@@ -64,6 +64,10 @@ struct DomainDataMut<'gc> {
     /// Movies whose definitions here don't keep them alive.
     detached: FnvHashSet<*const SwfMovie>,
 
+    /// A movie that loaded after a detached movie and left one of its names
+    /// to that movie's definition, then the detached movie.
+    kept_by: FnvHashSet<(*const SwfMovie, *const SwfMovie)>,
+
     /// All children of this domain. This is intended exclusively for
     /// use with `debug_ui`
     #[cfg(feature = "egui")]
@@ -76,6 +80,7 @@ impl DomainDataMut<'_> {
             defs: PropertyMap::new(),
             classes: PropertyMap::new(),
             detached: FnvHashSet::default(),
+            kept_by: FnvHashSet::default(),
             #[cfg(feature = "egui")]
             children: Vec::new(),
         }
@@ -372,7 +377,12 @@ impl<'gc> Domain<'gc> {
     ///
     /// This does nothing if the definition already exists in this domain or a parent.
     pub fn export_definition(self, name: QName<'gc>, script: Script<'gc>, mc: &Mutation<'gc>) {
-        if self.has_definition(name) {
+        if let Some((domain, defined)) = self.defining_script(name) {
+            domain.keep_for(
+                mc,
+                defined.translation_unit().movie_ptr(),
+                script.translation_unit().movie_ptr(),
+            );
             return;
         }
 
@@ -383,7 +393,12 @@ impl<'gc> Domain<'gc> {
     ///
     /// This does nothing if the definition already exists in this domain or a parent.
     pub fn export_class(self, export_name: QName<'gc>, class: Class<'gc>, mc: &Mutation<'gc>) {
-        if self.has_class(export_name) {
+        if let Some((domain, defined)) = self.defining_class(export_name) {
+            if let (Some(defined), Some(unit)) =
+                (defined.translation_unit(), class.translation_unit())
+            {
+                domain.keep_for(mc, defined.movie_ptr(), unit.movie_ptr());
+            }
             return;
         }
         self.cell_mut(mc).classes.insert_at_end(export_name, class);
@@ -391,6 +406,30 @@ impl<'gc> Domain<'gc> {
 
     pub fn defs(&self) -> Ref<'_, PropertyMap<'gc, Script<'gc>>> {
         Ref::map(self.cell(), |this| &this.defs)
+    }
+
+    fn defining_script(self, name: QName<'gc>) -> Option<(Self, Script<'gc>)> {
+        match self.cell().defs.get(name) {
+            Some(script) => Some((self, *script)),
+            None => self.0.parent?.defining_script(name),
+        }
+    }
+
+    fn defining_class(self, name: QName<'gc>) -> Option<(Self, Class<'gc>)> {
+        match self.cell().classes.get(name) {
+            Some(class) => Some((self, *class)),
+            None => self.0.parent?.defining_class(name),
+        }
+    }
+
+    fn keep_for(self, mc: &Mutation<'gc>, kept: *const SwfMovie, keeper: *const SwfMovie) {
+        if kept != keeper && self.is_detached(kept) {
+            self.cell_mut(mc).kept_by.insert((keeper, kept));
+        }
+    }
+
+    pub fn kept_by(self) -> Vec<(*const SwfMovie, *const SwfMovie)> {
+        self.cell().kept_by.iter().copied().collect()
     }
 
     /// Stops this domain's definitions from `movie` keeping it alive: they
@@ -430,6 +469,13 @@ impl<'gc> Domain<'gc> {
         cell.defs.retain(|script| !script_of(movies, *script));
         cell.classes.retain(|class| !class_of(movies, *class));
         cell.detached.retain(|movie| !movies.contains(movie));
+    }
+
+    pub fn forget_kept(self, _fc: &Finalization<'gc>, movies: &FnvHashSet<*const SwfMovie>) {
+        // SAFETY: The set holds no `Gc` pointers.
+        let mut cell = unsafe { self.0.cell.as_ref_cell() }.borrow_mut();
+        cell.kept_by
+            .retain(|(keeper, kept)| !movies.contains(keeper) && !movies.contains(kept));
     }
 
     pub fn is_default_domain_memory(&self) -> bool {

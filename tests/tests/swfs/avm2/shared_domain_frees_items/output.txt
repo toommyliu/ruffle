@@ -1,2 +1,3 @@
-loaded: Dropped true, Kept true, Other true
-after collections: Dropped false, Kept true, Other true
+loaded: Dropped true, Kept true, Other true, Lender true, Shared true
+after collections: Dropped false, Kept true, Other true, Lender true, Shared true
+Borrower: shared

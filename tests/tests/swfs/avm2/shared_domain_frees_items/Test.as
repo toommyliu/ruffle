@@ -9,12 +9,18 @@ package {
 	public class Test extends Sprite {
 		private var domain:ApplicationDomain = new ApplicationDomain(ApplicationDomain.currentDomain);
 		private var kept:Loader = new Loader();
-		private var pending:int = 3;
+		private var borrower:Loader = new Loader();
+		private var pending:int = 5;
 		private var frames:int = 0;
 		private var garbage:Array;
 
 		public function Test() {
 			var context:LoaderContext = new LoaderContext(false, domain);
+			var lender:Loader = new Loader();
+			lender.contentLoaderInfo.addEventListener(Event.COMPLETE, function(event:Event):void {
+				load(borrower, "gamefiles/items/Borrower.swf", context);
+			});
+			load(lender, "gamefiles/items/Lender.swf", context);
 			load(new Loader(), "gamefiles/items/Dropped.swf", context);
 			load(kept, "gamefiles/items/Kept.swf", context);
 			load(new Loader(), "Other.swf", context);
@@ -34,7 +40,7 @@ package {
 		}
 
 		private function report(when:String):void {
-			trace(when + ": Dropped " + domain.hasDefinition("Dropped") + ", Kept " + domain.hasDefinition("Kept") + ", Other " + domain.hasDefinition("Other"));
+			trace(when + ": Dropped " + domain.hasDefinition("Dropped") + ", Kept " + domain.hasDefinition("Kept") + ", Other " + domain.hasDefinition("Other") + ", Lender " + domain.hasDefinition("Lender") + ", Shared " + domain.hasDefinition("Shared"));
 		}
 
 		private function onEnterFrame(event:Event):void {
@@ -46,6 +52,11 @@ package {
 			if (frames == 60) {
 				removeEventListener(Event.ENTER_FRAME, onEnterFrame);
 				report("after collections");
+				try {
+					trace("Borrower: " + Object(borrower.content).describe());
+				} catch (error:Error) {
+					trace("Borrower: " + error);
+				}
 			}
 		}
 	}

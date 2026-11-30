@@ -581,12 +581,11 @@ impl<'gc> Library<'gc> {
     }
 
     pub fn resurrect_in_use(&self, fc: &Finalization<'gc>) -> bool {
-        let class_movies = self.avm2_class_registry.movies_of_live_classes(fc);
-        let newer_copies = self.newer_copies();
+        let movies_in_use = self.movies_in_use(fc);
         let mut resurrected = false;
         let mut in_use = Vec::new();
         for (movie, library) in self.movie_libraries.0.iter() {
-            if self.in_use(fc, &movie, library, &class_movies, &newer_copies) {
+            if movies_in_use.contains(&Arc::as_ptr(&movie)) {
                 resurrected |= library.resurrect(fc);
                 in_use.push(movie);
             }
@@ -601,8 +600,7 @@ impl<'gc> Library<'gc> {
     }
 
     pub fn forget_unused(&mut self, fc: &Finalization<'gc>) {
-        let class_movies = self.avm2_class_registry.movies_of_live_classes(fc);
-        let newer_copies = self.newer_copies();
+        let movies_in_use = self.movies_in_use(fc);
         // Not `retain`: weak_table's skips the entry after each one it
         // removes, and a library left here would keep characters that are
         // about to be freed.
@@ -610,11 +608,13 @@ impl<'gc> Library<'gc> {
             .movie_libraries
             .0
             .iter()
-            .filter(|(movie, library)| {
-                !self.in_use(fc, movie, library, &class_movies, &newer_copies)
-            })
+            .filter(|(movie, _)| !movies_in_use.contains(&Arc::as_ptr(movie)))
             .map(|(movie, _)| movie)
             .collect();
+        let unused_movies = unused.iter().map(Arc::as_ptr).collect();
+        for (domain, _) in by_detached_domain(self.movie_libraries.0.values()) {
+            domain.forget_kept(fc, &unused_movies);
+        }
         let libraries = unused
             .iter()
             .filter_map(|movie| self.movie_libraries.get(movie));
@@ -646,31 +646,34 @@ impl<'gc> Library<'gc> {
         library.created_cycle + 2 > self.gc_cycles
     }
 
-    /// A copy loading into a domain that already defines its names doesn't
-    /// define them, so the older copy has to outlast it.
-    fn newer_copies(&self) -> FnvHashSet<(*const DomainPtr, &str)> {
-        self.movie_libraries
+    fn movies_in_use(&self, fc: &Finalization<'gc>) -> FnvHashSet<*const SwfMovie> {
+        let class_movies = self.avm2_class_registry.movies_of_live_classes(fc);
+        let mut in_use: FnvHashSet<_> = self
+            .movie_libraries
             .0
-            .values()
-            .filter(|library| self.is_new(library))
-            .filter_map(|library| Some((library.detached_domain()?.as_ptr(), library.swf.url())))
-            .collect()
-    }
-
-    fn in_use(
-        &self,
-        fc: &Finalization<'gc>,
-        movie: &Arc<SwfMovie>,
-        library: &MovieLibrary<'gc>,
-        class_movies: &FnvHashSet<*const SwfMovie>,
-        newer_copies: &FnvHashSet<(*const DomainPtr, &str)>,
-    ) -> bool {
-        self.is_new(library)
-            || library.evidence.iter().any(|e| !e.is_dead(fc))
-            || class_movies.contains(&Arc::as_ptr(movie))
-            || library
-                .detached_domain()
-                .is_some_and(|domain| newer_copies.contains(&(domain.as_ptr(), movie.url())))
+            .iter()
+            .filter(|(movie, library)| {
+                self.is_new(library)
+                    || library.evidence.iter().any(|e| !e.is_dead(fc))
+                    || class_movies.contains(&Arc::as_ptr(movie))
+            })
+            .map(|(movie, _)| Arc::as_ptr(&movie))
+            .collect();
+        let kept_by: Vec<_> = by_detached_domain(self.movie_libraries.0.values())
+            .into_iter()
+            .flat_map(|(domain, _)| domain.kept_by())
+            .collect();
+        loop {
+            let known = in_use.len();
+            for (keeper, kept) in &kept_by {
+                if in_use.contains(keeper) {
+                    in_use.insert(*kept);
+                }
+            }
+            if in_use.len() == known {
+                return in_use;
+            }
+        }
     }
 
     pub fn library_for_movie(&self, movie: Arc<SwfMovie>) -> Option<&MovieLibrary<'gc>> {
