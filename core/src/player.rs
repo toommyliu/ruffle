@@ -593,6 +593,7 @@ impl Player {
             return;
         }
 
+        self.audio.advance_time(dt);
         self.frame_accumulator += dt;
         let frame_duration = self.frame_duration();
 

@@ -1,4 +1,8 @@
+[subtests.mixer]
 num_frames = 50
 
-[player_options]
+[subtests.mixer.player_options]
 with_audio = true
+
+[subtests.null]
+num_ticks = 50

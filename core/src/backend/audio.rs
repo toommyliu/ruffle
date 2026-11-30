@@ -33,6 +33,8 @@ mod decoders {
     pub enum Error {
         #[error("Too many sounds are playing")]
         TooManySounds,
+        #[error("Sound is not registered")]
+        UnregisteredSound,
     }
 }
 
@@ -174,6 +176,9 @@ pub trait AudioBackend: Any {
 
     fn get_sound_peak(&mut self, instance: SoundInstanceHandle) -> Option<[f32; 2]>;
 
+    /// Elapsed player time since the previous tick, before this tick starts any sounds.
+    fn advance_time(&mut self, _dt: FloatDuration) {}
+
     /// Allows the audio backend to update.
     ///
     /// Runs once per event loop iteration.
@@ -221,9 +226,17 @@ struct NullSound {
     format: swf::SoundFormat,
 }
 
+struct NullSoundInstance {
+    elapsed_ms: f64,
+    start_ms: f64,
+    loop_ms: f64,
+    duration_ms: f64,
+}
+
 /// Audio backend that ignores all audio.
 pub struct NullAudioBackend {
     sounds: SlotMap<SoundHandle, NullSound>,
+    instances: SlotMap<SoundInstanceHandle, NullSoundInstance>,
     volume: f32,
 }
 
@@ -231,6 +244,7 @@ impl NullAudioBackend {
     pub fn new() -> NullAudioBackend {
         NullAudioBackend {
             sounds: SlotMap::with_key(),
+            instances: SlotMap::with_key(),
             volume: 1.0,
         }
     }
@@ -264,12 +278,24 @@ impl AudioBackend for NullAudioBackend {
     }
 
     fn register_mp3(&mut self, _data: &[u8]) -> Result<SoundHandle, DecodeError> {
+        #[cfg(all(feature = "audio", feature = "mp3"))]
+        let (sample_rate, duration) = {
+            let metadata = decoders::mp3_metadata(&Arc::from(_data))?;
+            (
+                metadata.sample_rate,
+                FloatDuration::from_secs(
+                    f64::from(metadata.num_sample_frames) / f64::from(metadata.sample_rate),
+                ),
+            )
+        };
+        #[cfg(not(all(feature = "audio", feature = "mp3")))]
+        let (sample_rate, duration) = (44100, FloatDuration::ZERO);
         Ok(self.sounds.insert(NullSound {
             size: 0,
-            duration: FloatDuration::ZERO,
+            duration,
             format: swf::SoundFormat {
                 compression: swf::AudioCompression::Mp3,
-                sample_rate: 44100,
+                sample_rate,
                 is_stereo: true,
                 is_16_bit: true,
             },
@@ -278,10 +304,29 @@ impl AudioBackend for NullAudioBackend {
 
     fn start_sound(
         &mut self,
-        _sound: SoundHandle,
-        _sound_info: &swf::SoundInfo,
+        sound: SoundHandle,
+        settings: &swf::SoundInfo,
     ) -> Result<SoundInstanceHandle, DecodeError> {
-        Ok(SoundInstanceHandle::null())
+        let sound = self
+            .sounds
+            .get(sound)
+            .ok_or(DecodeError::UnregisteredSound)?;
+        let sample_rate = f64::from(sound.format.sample_rate);
+        let sample_ms = |sample: u32| {
+            (f64::from(sample) / (44100.0 / sample_rate)).trunc() * 1000.0 / sample_rate
+        };
+        let start_ms = sample_ms(settings.in_sample.unwrap_or(0));
+        let duration_ms = sound.duration.as_millis();
+        let end_ms = settings
+            .out_sample
+            .map_or(duration_ms, |sample| sample_ms(sample).min(duration_ms));
+        let loop_ms = (end_ms - start_ms).max(0.0);
+        Ok(self.instances.insert(NullSoundInstance {
+            elapsed_ms: 0.0,
+            start_ms,
+            loop_ms,
+            duration_ms: loop_ms * f64::from(settings.num_loops.max(1)),
+        }))
     }
 
     fn start_stream(
@@ -300,11 +345,36 @@ impl AudioBackend for NullAudioBackend {
         Ok(SoundInstanceHandle::null())
     }
 
-    fn stop_sound(&mut self, _sound: SoundInstanceHandle) {}
+    fn stop_sound(&mut self, sound: SoundInstanceHandle) {
+        self.instances.remove(sound);
+    }
 
-    fn stop_all_sounds(&mut self) {}
-    fn get_sound_position(&self, _instance: SoundInstanceHandle) -> Option<f64> {
-        Some(0.0)
+    fn stop_all_sounds(&mut self) {
+        self.instances.clear();
+    }
+
+    fn advance_time(&mut self, dt: FloatDuration) {
+        if !self.instances.is_empty() {
+            self.instances.retain(|_, sound| {
+                sound.elapsed_ms += dt.as_millis();
+                sound.elapsed_ms < sound.duration_ms
+            });
+        }
+    }
+
+    fn get_sound_position(&self, instance: SoundInstanceHandle) -> Option<f64> {
+        if instance.is_null() {
+            // Timeline and substream sounds have no registered duration.
+            return Some(0.0);
+        }
+        let sound = self.instances.get(instance)?;
+        Some(
+            if sound.elapsed_ms < sound.loop_ms || sound.loop_ms == 0.0 {
+                sound.start_ms + sound.elapsed_ms
+            } else {
+                sound.start_ms + sound.elapsed_ms % sound.loop_ms
+            },
+        )
     }
     fn get_sound_duration(&self, sound: SoundHandle) -> Option<FloatDuration> {
         if let Some(sound) = self.sounds.get(sound) {
@@ -347,6 +417,46 @@ impl AudioBackend for NullAudioBackend {
 impl Default for NullAudioBackend {
     fn default() -> Self {
         NullAudioBackend::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_audio_loops_between_sample_offsets() {
+        let mut audio = NullAudioBackend::new();
+        let sound = audio
+            .register_sound(&swf::Sound {
+                id: 1,
+                format: swf::SoundFormat {
+                    compression: swf::AudioCompression::Uncompressed,
+                    sample_rate: 11025,
+                    is_stereo: false,
+                    is_16_bit: false,
+                },
+                num_samples: 22050,
+                data: &[],
+            })
+            .unwrap();
+        let settings = swf::SoundInfo {
+            event: swf::SoundEvent::Event,
+            in_sample: Some(17640),
+            out_sample: Some(35280),
+            num_loops: 2,
+            envelope: None,
+        };
+        let instance = audio.start_sound(sound, &settings).unwrap();
+        let stopped = audio.start_sound(sound, &settings).unwrap();
+        audio.stop_sound(stopped);
+        audio.unregister_sound(sound);
+        assert_eq!(audio.get_sound_position(stopped), None);
+        assert_eq!(audio.get_sound_position(instance), Some(400.0));
+        audio.advance_time(FloatDuration::from_millis(700.0));
+        assert_eq!(audio.get_sound_position(instance), Some(700.0));
+        audio.advance_time(FloatDuration::from_millis(100.0));
+        assert_eq!(audio.get_sound_position(instance), None);
     }
 }
 
