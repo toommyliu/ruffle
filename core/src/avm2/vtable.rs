@@ -47,7 +47,7 @@ struct VTableData<'gc> {
 #[derive(Collect, Default)]
 #[collect(no_drop)]
 struct MethodTable<'gc> {
-    inherited: Option<Gc<'gc, Box<[ClassBoundMethod<'gc>]>>>,
+    inherited: Lock<Option<Gc<'gc, Box<[ClassBoundMethod<'gc>]>>>>,
     /// Sorted.
     override_ids: Box<[usize]>,
     overrides: Box<[ClassBoundMethod<'gc>]>,
@@ -87,7 +87,7 @@ impl<'gc> MethodTableBuilder<'gc> {
         self.overrides.sort_by_key(|(disp_id, _)| *disp_id);
         let (override_ids, overrides) = self.overrides.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
         MethodTable {
-            inherited: self.inherited,
+            inherited: Lock::new(self.inherited),
             override_ids: override_ids.into_boxed_slice(),
             overrides: overrides.into_boxed_slice(),
             declared: self.declared.into_boxed_slice(),
@@ -98,6 +98,7 @@ impl<'gc> MethodTableBuilder<'gc> {
 impl<'gc> MethodTable<'gc> {
     fn inherited(&self) -> &'gc [ClassBoundMethod<'gc>] {
         self.inherited
+            .get()
             .map_or(&[], |methods| &Gc::as_ref(methods)[..])
     }
 
@@ -284,7 +285,7 @@ impl<'gc> VTable<'gc> {
             return methods;
         }
         let table = &self.0.method_table;
-        let methods = match table.inherited {
+        let methods = match table.inherited.get() {
             Some(inherited) if table.adds_nothing() => inherited,
             _ => Gc::new(mc, table.to_vec().into_boxed_slice()),
         };
@@ -318,24 +319,26 @@ impl<'gc> VTable<'gc> {
     pub fn replace_scopes_with(self, mc: &Mutation<'gc>, new_scope: ScopeChain<'gc>) {
         let this = Gc::write(mc, self.0);
         let table = field!(this, VTableData, method_table);
-        let flattened = self
-            .0
-            .flattened_methods
-            .get()
-            .filter(|methods| {
-                !(self.0.method_table.inherited)
-                    .is_some_and(|inherited| Gc::ptr_eq(*methods, inherited))
-            })
-            .map(|methods| Gc::write(mc, methods).as_deref());
+        if let Some(inherited) = table.inherited.get() {
+            let rescoped = inherited
+                .iter()
+                .map(|method| ClassBoundMethod {
+                    scope: Lock::new(Some(new_scope)),
+                    ..method.clone()
+                })
+                .collect();
+            unlock!(table, MethodTable, inherited).set(Some(Gc::new(mc, rescoped)));
+        }
         let tables = [
             field!(table, MethodTable, overrides).as_deref(),
             field!(table, MethodTable, declared).as_deref(),
         ];
-        for methods in tables.into_iter().chain(flattened) {
+        for methods in tables {
             for i in 0..methods.len() {
                 unlock!(&methods[i], ClassBoundMethod, scope).set(Some(new_scope));
             }
         }
+        unlock!(this, VTableData, flattened_methods).set(None);
     }
 
     fn init_vtable(
