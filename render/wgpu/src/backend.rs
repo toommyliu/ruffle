@@ -12,8 +12,8 @@ use crate::target::{MaybeOwnedBuffer, TextureTarget};
 use crate::target::{RenderTargetFrame, TextureBufferInfo};
 use crate::utils::{BufferDimensions, run_copy_pipeline};
 use crate::{
-    Descriptors, DroppedTextures, Error, PosColorVertex, PosUvVertex, QueueSyncHandle,
-    RenderTarget, SwapChainTarget, Texture, as_texture, format_list, get_backend_names,
+    Descriptors, Error, PosColorVertex, PosUvVertex, QueueSyncHandle, RenderTarget,
+    SwapChainTarget, Texture, as_texture, format_list, get_backend_names,
 };
 use fnv::FnvHashMap;
 use image::imageops::FilterType;
@@ -89,7 +89,6 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     active_frame: ActiveFrame,
     profiler: GpuProfiler,
     mesh_buffers: MeshBuffers,
-    dropped_textures: Arc<DroppedTextures>,
 }
 
 #[derive(Debug)]
@@ -345,7 +344,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             active_frame,
             profiler,
             mesh_buffers,
-            dropped_textures: Default::default(),
         })
     }
 
@@ -1247,7 +1245,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 .end_frame(TEXTURE_MAX_IDLE_FRAMES, TEXTURE_POOL_MAX_IDLE_BYTES);
             self.mesh_buffers.end_frame();
         }
-        self.dropped_textures.destroy();
         self.count_pool_bytes();
         self.profiler
             .end_frame()
@@ -1312,7 +1309,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             clamped_linear: Default::default(),
             clamped_nearest: Default::default(),
             copy_count: Cell::new(0),
-            dropped_textures: Some(self.dropped_textures.clone()),
             _live: crate::stats::Live::with_bytes(
                 &crate::stats::LIVE_BITMAP_TEXTURES,
                 &crate::stats::LIVE_BITMAP_BYTES,
@@ -1465,7 +1461,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.texture_pool.destroy_idle_textures();
         self.offscreen_texture_pool.destroy_idle_textures();
         self.offscreen_buffer_pool.destroy_available();
-        self.dropped_textures.destroy();
         self.chunk_buffers.drop_lists();
         // Browsers hand destroyed resources back only once the queue submits again.
         self.descriptors.queue.submit(None);
@@ -1626,7 +1621,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     clamped_linear: Default::default(),
                     clamped_nearest: Default::default(),
                     copy_count: Cell::new(0),
-                    dropped_textures: Some(self.dropped_textures.clone()),
                     _live: crate::stats::Live::new(&crate::stats::LIVE_BITMAP_TEXTURES),
                 }))
             }
@@ -1792,7 +1786,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             clamped_linear: Default::default(),
             clamped_nearest: Default::default(),
             copy_count: Cell::new(0),
-            dropped_textures: Some(self.dropped_textures.clone()),
             _live: crate::stats::Live::with_bytes(
                 &crate::stats::LIVE_BITMAP_TEXTURES,
                 &crate::stats::LIVE_EMPTY_TEXTURE_BYTES,
@@ -2038,5 +2031,35 @@ fn vertex_bounds(mesh: &ruffle_render::tessellator::Mesh) -> swf::Rectangle<swf:
         y_min: swf::Twips::from_pixels(min.1.into()),
         x_max: swf::Twips::from_pixels(max.0.into()),
         y_max: swf::Twips::from_pixels(max.1.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_bitmap_frees_its_texture_without_drawing_a_frame() {
+        let metal = wgpu::Backends::METAL;
+        let Ok(mut renderer) =
+            WgpuRenderBackend::for_offscreen((1, 1), metal, wgpu::PowerPreference::LowPower)
+        else {
+            return;
+        };
+        let device = renderer.descriptors.device.clone();
+        let textures = || device.get_internal_counters().hal.textures.read();
+        let before = textures();
+        let bitmap = Bitmap::new(4, 4, BitmapFormat::Rgba, vec![0; 64]);
+        let handle = renderer.register_bitmap(bitmap).unwrap();
+        assert_eq!(textures(), before + 1);
+        drop(handle);
+        let submitted = renderer.active_frame.submit_direct(&renderer.descriptors);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submitted),
+                timeout: None,
+            })
+            .unwrap();
+        assert_eq!(textures(), before);
     }
 }

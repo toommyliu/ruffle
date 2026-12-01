@@ -51,3 +51,6 @@ ignored = [
     # Not used directly, declared only to enable its `profile-with-tracy` feature.
     "profiling"
 ]
+
+[dev-dependencies]
+wgpu = { workspace = true, features = ["counters"] }
