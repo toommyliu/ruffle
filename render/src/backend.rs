@@ -99,6 +99,20 @@ pub trait RenderBackend: Any {
         cache_entries: Vec<BitmapCacheEntry>,
     );
 
+    /// Releases the draw list retained for an idle presentation surface.
+    fn discard_retained_frame(&mut self) {}
+
+    /// The target must still display the last submitted frame. Call `submit_frame` if the
+    /// caller modified the target or its source textures outside this backend.
+    fn submit_frame_if_changed(
+        &mut self,
+        clear: Color,
+        commands: CommandList,
+        cache_entries: Vec<BitmapCacheEntry>,
+    ) {
+        self.submit_frame(clear, commands, cache_entries);
+    }
+
     fn create_empty_texture(
         &mut self,
         width: NonZeroU32,
@@ -643,6 +657,12 @@ pub enum Context3DCommand<'a> {
 
 #[derive(Clone, Debug)]
 pub struct ShapeHandle(pub Arc<dyn ShapeHandleImpl>);
+
+impl PartialEq for ShapeHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 pub trait ShapeHandleImpl: Any + Debug {}
 

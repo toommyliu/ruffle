@@ -82,6 +82,8 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     // `get_viewport_dimensions`
     viewport_scale_factor: f64,
     memory_pressure: bool,
+    previous_frame: Option<(Color, CommandList)>,
+    has_context3d: bool,
     texture_pool: TexturePool,
     offscreen_texture_pool: TexturePool,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
@@ -216,6 +218,7 @@ impl WgpuRenderBackend<SwapChainTarget> {
         window: wgpu::SurfaceTargetUnsafe,
         size: (u32, u32),
     ) -> Result<(), Error> {
+        self.previous_frame = None;
         let descriptors = &self.descriptors;
         let surface = unsafe { descriptors.wgpu_instance.create_surface_unsafe(window)? };
         self.target =
@@ -268,6 +271,7 @@ impl WgpuRenderBackend<crate::target::TextureTarget> {
 
 impl<T: RenderTarget> WgpuRenderBackend<T> {
     pub fn set_max_sample_count(&mut self, sample_count: u32) {
+        self.previous_frame = None;
         self.descriptors.set_max_sample_count(sample_count);
         self.surface = Surface::new(
             &self.descriptors,
@@ -337,6 +341,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             shape_tessellator: ShapeTessellator::new(),
             viewport_scale_factor: 1.0,
             memory_pressure: false,
+            previous_frame: None,
+            has_context3d: false,
             texture_pool: TexturePool::new(),
             offscreen_texture_pool: TexturePool::new(),
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
@@ -347,12 +353,106 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         })
     }
 
+    #[instrument(level = "debug", skip_all)]
+    fn draw_frame(
+        &mut self,
+        clear: Color,
+        commands: CommandList,
+        cache_entries: Vec<BitmapCacheEntry>,
+        retain: bool,
+    ) {
+        let retain =
+            retain && !self.has_context3d && !self.memory_pressure && cache_entries.is_empty();
+        if retain
+            && self
+                .previous_frame
+                .as_ref()
+                .is_some_and(|(previous_clear, previous)| {
+                    *previous_clear == clear && *previous == commands
+                })
+        {
+            self.end_frame_resources();
+            return;
+        }
+        let frame_output = self.target.get_next_texture();
+        if frame_output.is_none() {
+            // Attempt to recreate the swap chain in this case.
+            self.target.resize(
+                &self.descriptors.device,
+                self.target.width(),
+                self.target.height(),
+            );
+        }
+
+        self.previous_frame = (retain && frame_output.is_some()).then(|| (clear, commands.clone()));
+        self.draw_cache_entries(cache_entries);
+
+        if let Some(frame_output) = &frame_output {
+            self.surface.draw_commands_and_copy_to(
+                frame_output.view(),
+                RenderTargetMode::FreshWithColor(wgpu::Color {
+                    r: f64::from(clear.r) / 255.0,
+                    g: f64::from(clear.g) / 255.0,
+                    b: f64::from(clear.b) / 255.0,
+                    a: f64::from(clear.a) / 255.0,
+                }),
+                &self.descriptors,
+                &mut self.active_frame.uploads,
+                &mut self.chunk_buffers,
+                &mut self
+                    .profiler
+                    .scope("Frame commands", &mut self.active_frame.command_encoder),
+                &self.meshes,
+                commands,
+                LayerRef::None,
+                &mut self.texture_pool,
+            );
+        }
+        self.profiler
+            .resolve_queries(&mut self.active_frame.command_encoder);
+
+        match frame_output {
+            Some(frame_output) => {
+                self.active_frame
+                    .submit_for_target(&self.descriptors, &self.target, frame_output);
+            }
+            None => {
+                self.active_frame.submit_direct(&self.descriptors);
+            }
+        }
+        self.end_frame_resources();
+        self.profiler
+            .end_frame()
+            .expect("Frame should end successfully");
+        let timestamp_period = self.descriptors.queue.get_timestamp_period();
+        self.profiler.process_finished_frame(timestamp_period);
+    }
+
+    fn end_frame_resources(&mut self) {
+        if self.memory_pressure {
+            self.texture_pool.clear();
+            self.offscreen_texture_pool.clear();
+            self.offscreen_buffer_pool.destroy_available();
+            self.mesh_buffers.release_after_submit();
+        } else {
+            self.offscreen_texture_pool.end_frame(
+                OFFSCREEN_TEXTURE_MAX_IDLE_FRAMES,
+                TEXTURE_POOL_MAX_IDLE_BYTES,
+            );
+            self.texture_pool
+                .end_frame(TEXTURE_MAX_IDLE_FRAMES, TEXTURE_POOL_MAX_IDLE_BYTES);
+            self.mesh_buffers.end_frame();
+        }
+        self.count_pool_bytes();
+    }
+
     fn register_shape_internal(
         &mut self,
         shape: DistilledShape,
         bitmap_source: &dyn BitmapSource,
         scale: f32,
     ) -> Mesh {
+        self.previous_frame = None;
         crate::stats::count(&crate::stats::MESHES_CREATED);
         let shape_id = shape.id;
         let flat = shape.flat;
@@ -1061,6 +1161,7 @@ fn filter_into_cache(
 
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+        self.previous_frame = None;
         // Avoid panics from creating 0-sized framebuffers.
         // TODO: find a way to bubble an error when the size is too large
         let width = std::cmp::max(
@@ -1096,6 +1197,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         &mut self,
         profile: Context3DProfile,
     ) -> Result<Box<dyn Context3D>, BitmapError> {
+        self.previous_frame = None;
+        // Context3D can update textures without going through the 2D renderer.
+        self.has_context3d = true;
         Ok(Box::new(WgpuContext3D::new(
             self.descriptors.clone(),
             profile,
@@ -1141,6 +1245,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     fn set_quality(&mut self, quality: StageQuality) {
+        self.previous_frame = None;
         self.surface = Surface::new(
             &self.descriptors,
             quality,
@@ -1179,82 +1284,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         ShapeHandle(Arc::new(mesh))
     }
 
-    #[instrument(level = "debug", skip_all)]
     fn submit_frame(
         &mut self,
         clear: Color,
         commands: CommandList,
         cache_entries: Vec<BitmapCacheEntry>,
     ) {
-        let frame_output = self.target.get_next_texture();
-        if frame_output.is_none() {
-            // Attempt to recreate the swap chain in this case.
-            self.target.resize(
-                &self.descriptors.device,
-                self.target.width(),
-                self.target.height(),
-            );
-        }
+        self.draw_frame(clear, commands, cache_entries, false);
+    }
 
-        self.draw_cache_entries(cache_entries);
+    fn discard_retained_frame(&mut self) {
+        self.previous_frame = None;
+    }
 
-        if let Some(frame_output) = &frame_output {
-            self.surface.draw_commands_and_copy_to(
-                frame_output.view(),
-                RenderTargetMode::FreshWithColor(wgpu::Color {
-                    r: f64::from(clear.r) / 255.0,
-                    g: f64::from(clear.g) / 255.0,
-                    b: f64::from(clear.b) / 255.0,
-                    a: f64::from(clear.a) / 255.0,
-                }),
-                &self.descriptors,
-                &mut self.active_frame.uploads,
-                &mut self.chunk_buffers,
-                &mut self
-                    .profiler
-                    .scope("Frame commands", &mut self.active_frame.command_encoder),
-                &self.meshes,
-                commands,
-                LayerRef::None,
-                &mut self.texture_pool,
-            );
-        }
-        self.profiler
-            .resolve_queries(&mut self.active_frame.command_encoder);
-
-        match frame_output {
-            Some(frame_output) => {
-                self.active_frame
-                    .submit_for_target(&self.descriptors, &self.target, frame_output);
-            }
-            None => {
-                self.active_frame.submit_direct(&self.descriptors);
-            }
-        }
-        if self.memory_pressure {
-            self.texture_pool.clear();
-            self.offscreen_texture_pool.clear();
-            self.offscreen_buffer_pool.destroy_available();
-            self.mesh_buffers.release_after_submit();
-        } else {
-            self.offscreen_texture_pool.end_frame(
-                OFFSCREEN_TEXTURE_MAX_IDLE_FRAMES,
-                TEXTURE_POOL_MAX_IDLE_BYTES,
-            );
-            self.texture_pool
-                .end_frame(TEXTURE_MAX_IDLE_FRAMES, TEXTURE_POOL_MAX_IDLE_BYTES);
-            self.mesh_buffers.end_frame();
-        }
-        self.count_pool_bytes();
-        self.profiler
-            .end_frame()
-            .expect("Frame should end successfully");
-        let timestamp_period = self.descriptors.queue.get_timestamp_period();
-        self.profiler.process_finished_frame(timestamp_period);
+    fn submit_frame_if_changed(
+        &mut self,
+        clear: Color,
+        commands: CommandList,
+        cache_entries: Vec<BitmapCacheEntry>,
+    ) {
+        self.draw_frame(clear, commands, cache_entries, true);
     }
 
     #[instrument(level = "debug", skip_all)]
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, BitmapError> {
+        self.previous_frame = None;
         crate::stats::count(&crate::stats::TEXTURE_UPLOADS);
         let mut bitmap = bitmap.to_rgba();
 
@@ -1326,6 +1380,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         bitmap: Bitmap<'_>,
         mut region: PixelRegion,
     ) -> Result<(), BitmapError> {
+        self.previous_frame = None;
         crate::stats::count(&crate::stats::TEXTURE_UPLOADS);
         if region.width() == 0 || region.height() == 0 {
             // Nothing to do. It's important to bail out now, as the
@@ -1382,6 +1437,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         quality: StageQuality,
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
+        self.previous_frame = None;
         crate::stats::count(&crate::stats::OFFSCREEN_DRAWS);
         self.draw_cache_entries(cache_entries);
         let texture = as_texture(&handle);
@@ -1452,10 +1508,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     fn set_memory_pressure(&mut self, active: bool) {
+        self.previous_frame = None;
         self.memory_pressure = active;
     }
 
     fn release_pooled_resources(&mut self) {
+        self.previous_frame = None;
         self.active_frame.submit_direct(&self.descriptors);
         self.mesh_buffers.release_after_submit();
         self.texture_pool.destroy_idle_textures();
@@ -1476,6 +1534,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         dest_point: (i32, i32),
         filter: Filter,
     ) -> Option<Box<dyn SyncHandle>> {
+        self.previous_frame = None;
         let source_texture = as_texture(&source);
         let dest_texture = as_texture(&destination);
 
@@ -1576,6 +1635,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         arguments: &[PixelBenderShaderArgument],
         target: &PixelBenderTarget,
     ) -> Result<PixelBenderOutput, BitmapError> {
+        self.previous_frame = None;
         let output_channels = shader
             .0
             .parsed_shader()
@@ -1744,6 +1804,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         width: NonZeroU32,
         height: NonZeroU32,
     ) -> Result<BitmapHandle, BitmapError> {
+        self.previous_frame = None;
         crate::stats::count(&crate::stats::EMPTY_TEXTURES_CREATED);
         let width = width.get();
         let height = height.get();
@@ -2037,6 +2098,66 @@ fn vertex_bounds(mesh: &ruffle_render::tessellator::Mesh) -> swf::Rectangle<swf:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_retained_frame_displays_writes_to_the_same_bitmap() {
+        use ruffle_render::bitmap::PixelSnapping;
+        use ruffle_render::commands::CommandHandler;
+        use ruffle_render::transform::Transform;
+
+        let mut renderer = WgpuRenderBackend::for_offscreen(
+            (4, 4),
+            wgpu::Backends::METAL,
+            wgpu::PowerPreference::LowPower,
+        )
+        .unwrap();
+        let bitmap = |pixel: [u8; 4]| Bitmap::new(4, 4, BitmapFormat::Rgba, pixel.repeat(16));
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let handle = renderer.register_bitmap(bitmap(red)).unwrap();
+        let bounds = PixelRegion::for_whole_size(4, 4);
+        let mut commands = CommandList::new();
+        commands.render_bitmap(
+            handle.clone(),
+            Transform::default(),
+            false,
+            PixelSnapping::Never,
+            bounds,
+        );
+        renderer.submit_frame_if_changed(Color::BLACK, commands.clone(), vec![]);
+        assert_eq!(renderer.capture_frame().unwrap().get_pixel(2, 2).0, red);
+        renderer
+            .update_texture(&handle, bitmap(blue), bounds)
+            .unwrap();
+        renderer.submit_frame_if_changed(Color::BLACK, commands.clone(), vec![]);
+        assert_eq!(renderer.capture_frame().unwrap().get_pixel(2, 2).0, blue);
+
+        let cache = BitmapCacheEntry {
+            handle: handle.clone(),
+            clipped: false,
+            clear: Color::RED,
+            commands: CommandList::new(),
+            filters: vec![],
+        };
+        renderer.submit_frame_if_changed(Color::BLACK, commands.clone(), vec![cache]);
+        assert_eq!(renderer.capture_frame().unwrap().get_pixel(2, 2).0, red);
+
+        let source = renderer.register_bitmap(bitmap(blue)).unwrap();
+        let mut offscreen = CommandList::new();
+        offscreen.render_bitmap(
+            source,
+            Transform::default(),
+            false,
+            PixelSnapping::Never,
+            bounds,
+        );
+        renderer.submit_frame_if_changed(Color::BLACK, commands.clone(), vec![]);
+        let _sync =
+            renderer.render_offscreen(handle, offscreen, vec![], StageQuality::High, bounds);
+        renderer.submit_frame_if_changed(Color::BLACK, commands, vec![]);
+        assert_eq!(renderer.capture_frame().unwrap().get_pixel(2, 2).0, blue);
+    }
 
     #[test]
     fn a_dropped_bitmap_frees_its_texture_without_drawing_a_frame() {

@@ -2207,8 +2207,17 @@ impl Player {
         self.needs_render = true;
     }
 
-    #[instrument(level = "debug", skip_all)]
     pub fn render(&mut self) {
+        self.render_frame(false);
+    }
+
+    /// Use only while the presentation surface retains its previous contents.
+    pub fn render_if_changed(&mut self) {
+        self.render_frame(true);
+    }
+
+    #[instrument(name = "render", level = "debug", skip_all)]
+    fn render_frame(&mut self, retain: bool) {
         #[cfg(feature = "stats")]
         let started = self.stats.as_ref().map(|_| Instant::now());
 
@@ -2284,8 +2293,13 @@ impl Player {
             (cache_draws, commands)
         });
 
-        self.renderer
-            .submit_frame(background_color, commands, cache_draws);
+        if retain {
+            self.renderer
+                .submit_frame_if_changed(background_color, commands, cache_draws);
+        } else {
+            self.renderer
+                .submit_frame(background_color, commands, cache_draws);
+        }
 
         self.needs_render = false;
 

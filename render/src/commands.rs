@@ -33,13 +33,13 @@ pub trait CommandHandler {
 /// We cannot store the `PixelBenderShaderHandle` directly in `ExtendedBlendMode`,
 /// since we need to remember the shader even if the blend mode is changed
 /// to something else (so that the shader will still be used if we switch back)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RenderBlendMode {
     Builtin(BlendMode),
     Shader(PixelBenderShaderHandle),
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct CommandList {
     pub commands: Vec<Command>,
 
@@ -201,7 +201,7 @@ impl CommandHandler for CommandList {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     RenderBitmap {
         bitmap: BitmapHandle,
