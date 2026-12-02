@@ -9,6 +9,7 @@ use bitstream_io::BitRead;
 use simple_asn1::ASN1Block;
 use std::borrow::Cow;
 use std::io::{self, Read};
+use std::num::NonZeroUsize;
 
 /// Maximum buffer capacity for reading the SWF.
 ///
@@ -393,6 +394,7 @@ impl Drop for TransformBits<'_, '_> {
 pub struct Reader<'a> {
     input: &'a [u8],
     version: u8,
+    source_id: Option<NonZeroUsize>,
 }
 
 impl<'a> ReadSwfExt<'a> for Reader<'a> {
@@ -410,7 +412,23 @@ impl<'a> ReadSwfExt<'a> for Reader<'a> {
 impl<'a> Reader<'a> {
     #[inline]
     pub const fn new(input: &'a [u8], version: u8) -> Self {
-        Self { input, version }
+        Self {
+            input,
+            version,
+            source_id: None,
+        }
+    }
+
+    /// Identifies the owner when several movies read from the same byte buffer.
+    #[inline]
+    pub fn with_source_id(mut self, source_id: NonZeroUsize) -> Self {
+        self.source_id = Some(source_id);
+        self
+    }
+
+    #[inline]
+    pub fn source_id(&self) -> Option<NonZeroUsize> {
+        self.source_id
     }
 
     /// Returns the suggested string encoding for this SWF.

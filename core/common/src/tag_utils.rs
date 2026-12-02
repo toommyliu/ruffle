@@ -1,12 +1,71 @@
 use crate::sandbox::SandboxType;
 
 use gc_arena::Collect;
+use sha2::{Digest, Sha256};
 use std::fmt::{Debug, Formatter};
-use std::sync::Arc;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, Weak};
 use swf::{Fixed8, HeaderExt, Rectangle, Twips};
 use url::Url;
 
 pub type SwfStream<'a> = swf::read::Reader<'a>;
+
+#[derive(Clone)]
+enum MovieData {
+    Owned(Vec<u8>),
+    Shared(Arc<SharedFile>),
+}
+
+struct SharedFile {
+    digest: [u8; 32],
+    swf: swf::SwfBuf,
+}
+
+impl MovieData {
+    fn decode(
+        input: &[u8],
+        url: &str,
+        from_bytes: bool,
+    ) -> Result<(HeaderExt, Self), swf::error::Error> {
+        const MIN_FILE_SIZE: usize = 2 * 1024 * 1024;
+        static FILES: [Mutex<Weak<SharedFile>>; 64] = [const { Mutex::new(Weak::new()) }; 64];
+
+        if from_bytes || input.len() < MIN_FILE_SIZE {
+            let swf = swf::read::decompress_swf(input)?;
+            return Ok((swf.header, Self::Owned(swf.data)));
+        }
+
+        // Query parameters belong to the individual load.
+        let resource_url = url.split(['?', '#']).next().unwrap();
+        let mut hash = Sha256::new();
+        hash.update(resource_url.len().to_le_bytes());
+        hash.update(resource_url.as_bytes());
+        hash.update(input);
+        let digest: [u8; 32] = hash.finalize().into();
+        // Concurrent loads of the same file inflate it once. An unrelated file in
+        // the same slot can evict the weak reference while existing movies use it.
+        let mut slot = FILES[usize::from(digest[0]) % FILES.len()].lock().unwrap();
+        if let Some(file) = slot.upgrade()
+            && file.digest == digest
+        {
+            return Ok((file.swf.header.clone(), Self::Shared(file)));
+        }
+
+        let file = Arc::new(SharedFile {
+            digest,
+            swf: swf::read::decompress_swf(input)?,
+        });
+        *slot = Arc::downgrade(&file);
+        Ok((file.swf.header.clone(), Self::Shared(file)))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(file) => &file.swf.data,
+        }
+    }
+}
 
 /// An open, fully parsed SWF movie ready to play back, either in a Player or a
 /// MovieClip.
@@ -17,7 +76,7 @@ pub struct SwfMovie {
     header: HeaderExt,
 
     /// Uncompressed SWF data.
-    data: Vec<u8>,
+    data: MovieData,
 
     /// The URL the SWF was downloaded from.
     url: String,
@@ -67,7 +126,7 @@ impl SwfMovie {
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         Self {
             header,
-            data: vec![],
+            data: MovieData::Owned(Vec::new()),
             url,
             loader_url,
             parameters: Vec::new(),
@@ -97,7 +156,7 @@ impl SwfMovie {
         Self {
             header,
             compressed_len,
-            data: Vec::new(),
+            data: MovieData::Owned(Vec::new()),
             url,
             loader_url,
             parameters: Vec::new(),
@@ -124,7 +183,7 @@ impl SwfMovie {
         Self {
             header,
             compressed_len: compressed_data.len(),
-            data: compressed_data,
+            data: MovieData::Owned(compressed_data),
             url,
             loader_url,
             parameters: Vec::new(),
@@ -148,7 +207,7 @@ impl SwfMovie {
         let sandbox_type = SandboxType::infer(movie_url.as_str(), &header);
         Self {
             header,
-            data: vec![],
+            data: MovieData::Owned(Vec::new()),
             url: movie_url,
             loader_url: None,
             parameters: Vec::new(),
@@ -171,8 +230,9 @@ impl SwfMovie {
         load_bytes_info: Option<LoadBytesInfo>,
     ) -> Result<Self, swf::error::Error> {
         let compressed_len = swf_data.len();
-        let swf_buf = swf::read::decompress_swf(swf_data)?;
-        let encoding = swf::SwfStr::encoding_for_version(swf_buf.header.version());
+        let is_from_bytes = load_bytes_info.is_some();
+        let (header, data) = MovieData::decode(swf_data, &url, is_from_bytes)?;
+        let encoding = swf::SwfStr::encoding_for_version(header.version());
 
         // The loader SWF has full control over the tags of a SWF loaded using
         // `Loader.loadBytes`, so if we were to use the sandbox type declared in
@@ -181,11 +241,11 @@ impl SwfMovie {
         // a child SWF with different sandboxing.
         let sandbox_type = load_bytes_info
             .map(|i| i.loader_sandbox_type)
-            .unwrap_or_else(|| SandboxType::infer(url.as_str(), &swf_buf.header));
+            .unwrap_or_else(|| SandboxType::infer(url.as_str(), &header));
 
         let mut movie = Self {
-            header: swf_buf.header,
-            data: swf_buf.data,
+            header,
+            data,
             url,
             loader_url,
             parameters: Vec::new(),
@@ -193,7 +253,7 @@ impl SwfMovie {
             compressed_len,
             is_movie: true,
             force_avm1: false,
-            is_from_bytes: load_bytes_info.is_some(),
+            is_from_bytes,
             sandbox_type,
         };
         movie.append_parameters_from_url();
@@ -215,7 +275,7 @@ impl SwfMovie {
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         let mut movie = Self {
             header,
-            data: vec![],
+            data: MovieData::Owned(Vec::new()),
             url,
             loader_url: None,
             parameters: Vec::new(),
@@ -256,7 +316,7 @@ impl SwfMovie {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data
+        self.data.as_slice()
     }
 
     /// Returns the suggested string encoding for the given SWF version.
@@ -354,7 +414,7 @@ impl Debug for SwfMovie {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SwfMovie")
             .field("header", &self.header)
-            .field("data", &self.data.len())
+            .field("data", &self.data().len())
             .field("url", &self.url)
             .field("loader_url", &self.loader_url)
             .field("parameters", &self.parameters)
@@ -459,6 +519,11 @@ impl SwfSlice {
     /// slice, or the given reader refers to a different underlying movie, this
     /// function returns an empty slice.
     pub fn resize_to_reader(&self, reader: &SwfStream<'_>) -> Self {
+        if let Some(source) = reader.source_id()
+            && source != NonNull::from(self.movie.as_ref()).addr()
+        {
+            return self.copy_empty();
+        }
         self.to_subslice(reader.get_ref())
     }
 
@@ -482,6 +547,7 @@ impl SwfSlice {
     /// The `from` parameter is the offset to start reading the slice from.
     pub fn read_from(&self, from: u64) -> swf::read::Reader<'_> {
         swf::read::Reader::new(&self.data()[from as usize..], self.movie.version())
+            .with_source_id(NonNull::from(self.movie.as_ref()).addr())
     }
 
     /// Get the length of the SwfSlice.
@@ -495,4 +561,93 @@ impl SwfSlice {
 #[derive(Clone, Copy)]
 pub struct LoadBytesInfo {
     pub loader_sandbox_type: SandboxType,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn swf_with_payload(size: usize) -> Vec<u8> {
+        let payload = vec![0; size];
+        let tags = [swf::Tag::DefineBinaryData(swf::DefineBinaryData {
+            id: 1,
+            data: &payload,
+        })];
+        let mut file = Vec::new();
+        swf::write::write_swf(&swf::Header::default_with_swf_version(10), &tags, &mut file)
+            .unwrap();
+        file
+    }
+
+    #[test]
+    fn independent_loads_of_a_large_swf_share_tag_bytes() {
+        let url = "https://example.test/client.swf";
+        let mut file = swf_with_payload(4 * 1024 * 1024);
+        let first =
+            Arc::new(SwfMovie::from_data(&file, url.into(), Some("first".into()), None).unwrap());
+        let mut second =
+            SwfMovie::from_data(&file, format!("{url}?ver=2"), Some("second".into()), None)
+                .unwrap();
+        second.append_parameters([("character".into(), "second".into())]);
+        let second = Arc::new(second);
+        assert_eq!(first.data().as_ptr(), second.data().as_ptr());
+        let first_slice = SwfSlice::from(first.clone());
+        let second_slice = SwfSlice::from(second.clone());
+        let reader = second_slice.read_from(3);
+        assert!(first_slice.resize_to_reader(&reader).is_empty());
+        let tail = second_slice.resize_to_reader(&reader);
+        assert!(Arc::ptr_eq(&tail.movie, &second));
+        assert_eq!(tail.data(), &second.data()[3..]);
+        assert_eq!(first.loader_url(), Some("first"));
+        assert_eq!(second.loader_url(), Some("second"));
+        assert!(first.parameters().is_empty());
+        assert_eq!(second.url(), format!("{url}?ver=2"));
+        assert_eq!(
+            second.parameters(),
+            &[
+                ("ver".into(), "2".into()),
+                ("character".into(), "second".into())
+            ]
+        );
+
+        let other =
+            SwfMovie::from_data(&file, "https://other.test/client.swf".into(), None, None).unwrap();
+        assert!(
+            SwfSlice::from(first.clone())
+                .to_subslice(other.data())
+                .is_empty()
+        );
+
+        let from_bytes = SwfMovie::from_data(
+            &file,
+            url.into(),
+            None,
+            Some(LoadBytesInfo {
+                loader_sandbox_type: SandboxType::LocalWithFile,
+            }),
+        )
+        .unwrap();
+        assert!(from_bytes.is_from_bytes());
+        assert_eq!(from_bytes.sandbox_type(), SandboxType::LocalWithFile);
+        assert_ne!(first.data().as_ptr(), from_bytes.data().as_ptr());
+
+        let last_payload_byte = file.len() - 3;
+        file[last_payload_byte] ^= 1;
+        let changed = SwfMovie::from_data(&file, url.into(), None, None).unwrap();
+        assert_eq!(first.data().len(), changed.data().len());
+        assert_ne!(first.data(), changed.data());
+        assert_eq!(second.data(), first.data());
+    }
+
+    #[test]
+    fn unloading_the_last_movie_releases_the_shared_file() {
+        let input = swf_with_payload(2 * 1024 * 1024);
+        let movie = SwfMovie::from_data(&input, "file:///unload.swf".into(), None, None).unwrap();
+        let MovieData::Shared(file) = &movie.data else {
+            panic!("large file should be shared");
+        };
+        let weak = Arc::downgrade(file);
+        drop(movie);
+        assert!(weak.upgrade().is_none());
+    }
 }
