@@ -29,7 +29,8 @@ struct MainWindow {
     player: PlayerController,
     minimized: bool,
     /// Set from `WindowEvent::Occluded`, which winit only reports on macOS and X11
-    /// (and on X11 only without a compositor). Always false elsewhere.
+    /// (and on X11 only without a compositor), and when wgpu finds the surface
+    /// occluded, which only its Metal backend does. Always false elsewhere.
     occluded: bool,
     mouse_pos: PhysicalPosition<f64>,
     modifiers: Modifiers,
@@ -64,7 +65,9 @@ impl MainWindow {
                     crate::stats::render();
                 }
 
-                self.gui.render(player);
+                if self.gui.render(player).is_err() {
+                    self.occluded = true;
+                }
             }
 
             // Important that we return here, or we'll get a feedback loop with egui

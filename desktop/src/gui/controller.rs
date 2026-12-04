@@ -30,6 +30,8 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{ImePurpose as WinitImePurpose, Theme, Window};
 
+pub struct SurfaceOccluded;
+
 /// Integration layer connecting wgpu+winit to egui.
 pub struct GuiController {
     descriptors: Arc<Descriptors>,
@@ -315,7 +317,10 @@ impl GuiController {
         PhysicalPosition::new(x, y)
     }
 
-    pub fn render(&mut self, mut player: Option<MutexGuard<Player>>) {
+    pub fn render(
+        &mut self,
+        mut player: Option<MutexGuard<Player>>,
+    ) -> Result<(), SurfaceOccluded> {
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
             wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
@@ -337,24 +342,18 @@ impl GuiController {
                 // Testing on Vulkan shows that reconfiguring the surface works in that case.
                 tracing::warn!("Surface became unavailable: {:?}, reconfiguring", state);
                 self.reconfigure_surface();
-                return;
+                return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
                 // Acquiring the frame took too long (a full second, as of wgpu 29).
                 // The best thing we can do is skip a frame and wait.
                 tracing::warn!("Surface acquisition timed out, skipping a frame");
-                return;
+                return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
-                // The window is occluded (e.g. minimized or fully covered by
-                // another window), so there is no point in drawing anything.
-                // We normally don't even get here, as `WindowEvent::Occluded`
-                // makes us skip rendering entirely - but the two can race, and
-                // not every platform reports occlusion through winit.
-                // Unlike `Timeout`, this returns immediately, so it would repeat
-                // at the movie's frame rate: keep it quiet, it's not an error.
-                tracing::trace!("Surface is occluded, skipping a frame");
-                return;
+                // winit only reports changes in occlusion, so a window that is
+                // already occluded when it's shown never gets reported as such.
+                return Err(SurfaceOccluded);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 // Generic error, not much we can do.
@@ -500,6 +499,7 @@ impl GuiController {
         tracing_tracy::client::frame_mark();
         #[cfg(feature = "tracy_images")]
         self.tracy_frame_captures.finish_frame();
+        Ok(())
     }
 
     pub fn show_context_menu(
