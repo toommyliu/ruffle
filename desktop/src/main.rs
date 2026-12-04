@@ -191,11 +191,8 @@ fn main() -> Result<(), Error> {
     let (non_blocking_file, _file_guard) = log_writer().finish(File::create(log_path)?);
     let (non_blocking_stdout, _stdout_guard) = log_writer().finish(std::io::stdout());
 
-    let env_filter = tracing_subscriber::EnvFilter::builder().parse_lossy(
-        env::var("RUST_LOG")
-            .as_deref()
-            .unwrap_or("warn,ruffle=info,avm_trace=info"),
-    );
+    let env_filter = tracing_subscriber::EnvFilter::builder()
+        .parse_lossy(env::var("RUST_LOG").as_deref().unwrap_or("error"));
 
     let subscriber = tracing_subscriber::registry()
         .with(env_filter)
