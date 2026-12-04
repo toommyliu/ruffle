@@ -37,6 +37,7 @@ use std::cell::RefCell;
 use std::env;
 use std::fs::File;
 use std::panic::PanicHookInfo;
+use tracing_appender::non_blocking::NonBlockingBuilder;
 use tracing_subscriber::fmt::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -54,6 +55,9 @@ static GLOBAL: tracing_tracy::client::ProfiledAllocator<std::alloc::System> =
     tracing_tracy::client::ProfiledAllocator::new(std::alloc::System, 0);
 
 const AQW_LOADER_URL: &str = "https://game.aq.com/game/gamefiles/Loader4.swf?ver=a";
+
+// Each writer allocates and initializes every slot up front.
+const BUFFERED_LOG_LINES: usize = 8192;
 
 static RUFFLE_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -183,8 +187,9 @@ fn main() -> Result<(), Error> {
 
     // [NA] `_guard` cannot be `_` or it'll immediately drop
     // https://docs.rs/tracing-appender/latest/tracing_appender/non_blocking/index.html
-    let (non_blocking_file, _file_guard) = tracing_appender::non_blocking(File::create(log_path)?);
-    let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
+    let log_writer = || NonBlockingBuilder::default().buffered_lines_limit(BUFFERED_LOG_LINES);
+    let (non_blocking_file, _file_guard) = log_writer().finish(File::create(log_path)?);
+    let (non_blocking_stdout, _stdout_guard) = log_writer().finish(std::io::stdout());
 
     let env_filter = tracing_subscriber::EnvFilter::builder().parse_lossy(
         env::var("RUST_LOG")
