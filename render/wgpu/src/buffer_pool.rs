@@ -310,6 +310,8 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
     }
 }
 
+const MAX_FILTER_GROUPS: usize = 4096;
+
 /// Uniforms and vertices needed only by the frame being recorded, written
 /// through a staging belt at increasing offsets of one buffer. wgpu's WebGPU
 /// backend doesn't destroy a dropped buffer, so a buffer made for each of them
@@ -322,6 +324,18 @@ pub struct FrameUploads {
     buffer: wgpu::Buffer,
     used: u64,
     retired: Vec<wgpu::Buffer>,
+    filter_groups: FnvHashMap<FilterGroupKey, wgpu::BindGroup>,
+    last_filter_groups: FnvHashMap<FilterGroupKey, wgpu::BindGroup>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FilterGroupKey {
+    layout: wgpu::BindGroupLayout,
+    source: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    uniforms: wgpu::Buffer,
+    uniform_size: u64,
+    blurred: Option<wgpu::TextureView>,
 }
 
 impl FrameUploads {
@@ -332,6 +346,8 @@ impl FrameUploads {
             encoder: None,
             used: 0,
             retired: Vec::new(),
+            filter_groups: FnvHashMap::default(),
+            last_filter_groups: FnvHashMap::default(),
         }
     }
 
@@ -409,6 +425,72 @@ impl FrameUploads {
         }
     }
 
+    /// Binds the uniforms at offset 0; a dynamic offset selects them.
+    #[expect(clippy::too_many_arguments)]
+    pub fn filter_group(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        source: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        uniforms: &wgpu::Buffer,
+        uniform_size: u64,
+        blurred: Option<&wgpu::TextureView>,
+    ) -> wgpu::BindGroup {
+        let key = FilterGroupKey {
+            layout: layout.clone(),
+            source: source.clone(),
+            sampler: sampler.clone(),
+            uniforms: uniforms.clone(),
+            uniform_size,
+            blurred: blurred.cloned(),
+        };
+        if let Some(group) = self.filter_groups.get(&key) {
+            return group.clone();
+        }
+        if self.filter_groups.len() >= MAX_FILTER_GROUPS {
+            self.end_frame();
+        }
+        let group = self.last_filter_groups.remove(&key).unwrap_or_else(|| {
+            let uniforms = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: uniforms,
+                offset: 0,
+                size: wgpu::BufferSize::new(uniform_size),
+            });
+            let mut entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniforms,
+                },
+            ];
+            if let Some(blurred) = blurred {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(blurred),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: create_debug_label!("Filter group").as_deref(),
+                layout,
+                entries: &entries,
+            })
+        });
+        self.filter_groups.insert(key, group.clone());
+        group
+    }
+
+    pub fn end_frame(&mut self) {
+        self.last_filter_groups = std::mem::take(&mut self.filter_groups);
+    }
+
     pub fn finish_before_draws(
         &mut self,
         device: &wgpu::Device,
@@ -436,6 +518,18 @@ pub struct UploadedRange {
 }
 
 impl UploadedRange {
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    pub fn offset(&self) -> u32 {
+        self.offset as u32
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     pub fn binding(&self) -> wgpu::BindingResource<'_> {
         wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: &self.buffer,

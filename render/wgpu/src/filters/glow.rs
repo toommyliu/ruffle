@@ -196,32 +196,15 @@ impl GlowFilter {
             &descriptors.device,
             bytemuck::cast_slice(&[source.vertices_with_blur_offset(&blurred_source, blur_offset)]),
         );
-        let filter_group = descriptors
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: create_debug_label!("Filter group").as_deref(),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(source.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(
-                            descriptors.bitmap_samplers.get_sampler(false, false),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: uniform.binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(blurred_source.view),
-                    },
-                ],
-            });
+        let filter_group = uploads.filter_group(
+            &descriptors.device,
+            &self.bind_group_layout,
+            source.view,
+            descriptors.bitmap_samplers.get_sampler(false, false),
+            uniform.buffer(),
+            uniform.size(),
+            Some(blurred_source.view),
+        );
         crate::backend::count_render_pass(crate::stats::PassKind::Filter);
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: create_debug_label!("Glow filter").as_deref(),
@@ -230,7 +213,7 @@ impl GlowFilter {
         });
         render_pass.set_pipeline(pipeline);
 
-        render_pass.set_bind_group(0, &filter_group, &[0]);
+        render_pass.set_bind_group(0, &filter_group, &[uniform.offset()]);
 
         render_pass.set_vertex_buffer(0, vertices.slice());
         render_pass.set_index_buffer(
@@ -274,36 +257,15 @@ impl GlowFilter {
             bytemuck::cast_slice(&vertices),
             stride as u64,
         );
-        let filter_group = descriptors
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: create_debug_label!("Glows group").as_deref(),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(first.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(
-                            descriptors.bitmap_samplers.get_sampler(false, reduced),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &uniforms,
-                            offset: uniforms_offset,
-                            size: wgpu::BufferSize::new(size as u64),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(first_blurred.view),
-                    },
-                ],
-            });
+        let filter_group = uploads.filter_group(
+            &descriptors.device,
+            &self.bind_group_layout,
+            first.view,
+            descriptors.bitmap_samplers.get_sampler(false, reduced),
+            &uniforms,
+            size as u64,
+            Some(first_blurred.view),
+        );
 
         crate::backend::count_render_pass(crate::stats::PassKind::Filter);
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -329,7 +291,11 @@ impl GlowFilter {
                 0.0,
                 1.0,
             );
-            render_pass.set_bind_group(0, &filter_group, &[(i * stride) as u32]);
+            render_pass.set_bind_group(
+                0,
+                &filter_group,
+                &[uniforms_offset as u32 + (i * stride) as u32],
+            );
             if descriptors.base_vertex {
                 render_pass.draw_indexed(0..6, 4 * i as i32, 0..1);
             } else {

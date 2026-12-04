@@ -429,6 +429,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
     }
 
     fn end_frame_resources(&mut self) {
+        self.active_frame.uploads.end_frame();
         if self.memory_pressure {
             self.texture_pool.clear();
             self.offscreen_texture_pool.clear();

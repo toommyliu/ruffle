@@ -613,6 +613,7 @@ impl BlurFilter {
                     self.render_with_uniform_buffers(
                         descriptors,
                         draw_encoder,
+                        uploads,
                         pipeline,
                         &target,
                         previous_view,
@@ -625,6 +626,7 @@ impl BlurFilter {
                 self.render_with_uniform_buffers(
                     descriptors,
                     draw_encoder,
+                    uploads,
                     pipeline,
                     &flop,
                     previous_view,
@@ -683,28 +685,15 @@ impl BlurFilter {
         let uniform = Blur2dUniform::new(source, kernels);
         let uniform = uploads.uniform(descriptors, bytemuck::cast_slice(&[uniform]));
 
-        let bind_group = descriptors
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: create_debug_label!("Single pass blur group").as_deref(),
-                layout: &self.bind_group_layout_2d,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(source.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(
-                            descriptors.bitmap_samplers.get_sampler(false, true),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: uniform.binding(),
-                    },
-                ],
-            });
+        let bind_group = uploads.filter_group(
+            &descriptors.device,
+            &self.bind_group_layout_2d,
+            source.view,
+            descriptors.bitmap_samplers.get_sampler(false, true),
+            uniform.buffer(),
+            uniform.size(),
+            None,
+        );
 
         crate::backend::count_render_pass(crate::stats::PassKind::Filter);
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -713,7 +702,7 @@ impl BlurFilter {
             ..Default::default()
         });
         render_pass.set_pipeline(self.pipeline_2d(descriptors, sample_count));
-        render_pass.set_bind_group(0, &bind_group, &[0]);
+        render_pass.set_bind_group(0, &bind_group, &[uniform.offset()]);
         render_pass.set_vertex_buffer(
             0,
             descriptors
@@ -758,32 +747,15 @@ impl BlurFilter {
         }
         let (uniforms, uniforms_offset) =
             uploads.write(&descriptors.device, &uniforms, stride as u64);
-        let bind_group = descriptors
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: create_debug_label!("Single pass blurs group").as_deref(),
-                layout: &self.bind_group_layout_2d,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(first.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(
-                            descriptors.bitmap_samplers.get_sampler(false, true),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &uniforms,
-                            offset: uniforms_offset,
-                            size: wgpu::BufferSize::new(size as u64),
-                        }),
-                    },
-                ],
-            });
+        let bind_group = uploads.filter_group(
+            &descriptors.device,
+            &self.bind_group_layout_2d,
+            first.view,
+            descriptors.bitmap_samplers.get_sampler(false, true),
+            &uniforms,
+            size as u64,
+            None,
+        );
 
         crate::backend::count_render_pass(crate::stats::PassKind::Filter);
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -812,7 +784,11 @@ impl BlurFilter {
                 0.0,
                 1.0,
             );
-            render_pass.set_bind_group(0, &bind_group, &[(i * stride) as u32]);
+            render_pass.set_bind_group(
+                0,
+                &bind_group,
+                &[uniforms_offset as u32 + (i * stride) as u32],
+            );
             render_pass.draw_indexed(0..6, 0, 0..1);
         }
     }
@@ -982,31 +958,16 @@ impl BlurFilter {
                     .iter()
                     .any(|blur| step < blur.steps() && blur.resampling(step).is_some() == resampled)
             };
-            let group = |layout, (buffer, offset): &(wgpu::Buffer, u64), size: usize| {
-                descriptors
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: create_debug_label!("Blurs group").as_deref(),
-                        layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(input),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer,
-                                    offset: *offset,
-                                    size: wgpu::BufferSize::new(size as u64),
-                                }),
-                            },
-                        ],
-                    })
+            let mut group = |layout, (buffer, _): &(wgpu::Buffer, u64), size: usize| {
+                uploads.filter_group(
+                    &descriptors.device,
+                    layout,
+                    input,
+                    sampler,
+                    buffer,
+                    size as u64,
+                    None,
+                )
             };
             let blur_group = used(false).then(|| group(&self.bind_group_layout, &uniforms, size));
             let resample_group = resample_uniforms
@@ -1060,9 +1021,15 @@ impl BlurFilter {
                 let (group, offset) = match resample {
                     Some(resampling) => (
                         &resample_group,
-                        (2 * i + resampling as usize) * resample_stride,
+                        resample_uniforms
+                            .as_ref()
+                            .map_or(0, |(_, base)| *base as usize)
+                            + (2 * i + resampling as usize) * resample_stride,
                     ),
-                    None => (&blur_group, (step * blurs.len() + i) * stride),
+                    None => (
+                        &blur_group,
+                        uniforms.1 as usize + (step * blurs.len() + i) * stride,
+                    ),
                 };
                 render_pass.set_bind_group(
                     0,
@@ -1088,34 +1055,22 @@ impl BlurFilter {
         &self,
         descriptors: &Descriptors,
         draw_encoder: &mut CommandEncoder,
+        uploads: &mut FrameUploads,
         pipeline: &RenderPipeline,
         destination: &CommandTarget,
         source: &TextureView,
         vertices: BufferSlice,
         uniform: &crate::buffer_pool::UploadedRange,
     ) {
-        let filter_group = descriptors
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: create_debug_label!("Filter group").as_deref(),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(source),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(
-                            descriptors.bitmap_samplers.get_sampler(false, true),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: uniform.binding(),
-                    },
-                ],
-            });
+        let filter_group = uploads.filter_group(
+            &descriptors.device,
+            &self.bind_group_layout,
+            source,
+            descriptors.bitmap_samplers.get_sampler(false, true),
+            uniform.buffer(),
+            uniform.size(),
+            None,
+        );
 
         crate::backend::count_render_pass(crate::stats::PassKind::Filter);
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1125,7 +1080,7 @@ impl BlurFilter {
         });
         render_pass.set_pipeline(pipeline);
 
-        render_pass.set_bind_group(0, &filter_group, &[0]);
+        render_pass.set_bind_group(0, &filter_group, &[uniform.offset()]);
 
         render_pass.set_vertex_buffer(0, vertices);
         render_pass.set_index_buffer(
