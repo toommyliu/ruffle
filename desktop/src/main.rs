@@ -59,6 +59,8 @@ thread_local! {
 static GLOBAL: tracing_tracy::client::ProfiledAllocator<std::alloc::System> =
     tracing_tracy::client::ProfiledAllocator::new(std::alloc::System, 0);
 
+pub const REPOSITORY: &str = "https://github.com/toommyliu/ruffle";
+
 const AQW_LOADER_URL: &str = "https://game.aq.com/game/gamefiles/Loader4.swf?ver=a";
 
 // Each writer allocates and initializes every slot up front.
@@ -117,13 +119,13 @@ fn panic_hook(info: &PanicHookInfo) {
     }
     let extra_info = extra_info.join("\n");
 
+    let report = format!(
+        "Ruffle {RUFFLE_VERSION} on {}\n\n{panic_text}\n\n{extra_info}",
+        os_info::get()
+    );
     let crash_file = CRASH_DIRECTORY.get().and_then(|directory| {
         let path = directory.join(Utc::now().format("crash_%F_%H-%M-%S.md").to_string());
-        let report = format!(
-            "Ruffle {RUFFLE_VERSION} on {}\n\n{panic_text}\n\n{extra_info}",
-            os_info::get()
-        );
-        std::fs::write(&path, report).ok().map(|()| path)
+        std::fs::write(&path, &report).ok().map(|()| path)
     });
     let saved = crash_file
         .map(|path| format!("A crash report was saved to {}.\n\n", path.display()))
@@ -145,24 +147,12 @@ fn panic_hook(info: &PanicHookInfo) {
         .show()
         == MessageDialogResult::Yes
     {
+        let title = swf_name.map_or_else(|| "Crash".to_string(), |name| format!("Crash on {name}"));
         // The URL cannot be too long.
-        let panic_text = truncate_to_line_boundary(panic_text, 2048);
-
-        let mut params = vec![
-            ("panic_text", panic_text),
-            ("platform", "Desktop app".to_string()),
-            ("operating_system", os_info::get().to_string()),
-            ("ruffle_version", RUFFLE_VERSION.to_string()),
-        ];
-        if let Some(swf_name) = swf_name {
-            params.push(("title", format!("Crash on {swf_name}")));
-        }
-        if !extra_info.is_empty() {
-            params.push(("extra_info", extra_info));
-        }
+        let body = truncate_to_line_boundary(report, 4096);
         if let Ok(url) = Url::parse_with_params(
-            "https://github.com/ruffle-rs/ruffle/issues/new?assignees=&labels=bug&template=crash_report.yml",
-            &params,
+            &format!("{REPOSITORY}/issues/new"),
+            [("title", title), ("body", body)],
         ) {
             let _ = webbrowser::open(url.as_str());
         }

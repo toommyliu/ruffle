@@ -98,19 +98,26 @@ impl MenuBar {
         mut player: Option<&mut Player>,
     ) {
         egui::Panel::top("menu_bar").show(egui_ui, |ui| {
-             egui::MenuBar::new().ui(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 self.file_menu(locale, ui, dialogs, player.is_some());
                 self.view_menu(locale, ui, &mut player);
                 self.controls_menu(locale, ui, dialogs, &mut player);
-                ui.menu_button( text(locale, "bookmarks-menu"), |ui| {
-                    if Button::new(text(locale, "bookmarks-menu-add")).ui(ui).clicked() {
+                ui.menu_button(text(locale, "bookmarks-menu"), |ui| {
+                    if Button::new(text(locale, "bookmarks-menu-add"))
+                        .ui(ui)
+                        .clicked()
+                    {
                         ui.close();
 
-                        let content_descriptor = self.currently_opened.as_ref().map(|(desc, _)| desc.clone());
+                        let content_descriptor =
+                            self.currently_opened.as_ref().map(|(desc, _)| desc.clone());
                         dialogs.open_add_bookmark(content_descriptor);
                     }
 
-                    if Button::new(text(locale, "bookmarks-menu-manage")).ui(ui).clicked() {
+                    if Button::new(text(locale, "bookmarks-menu-manage"))
+                        .ui(ui)
+                        .clicked()
+                    {
                         ui.close();
                         dialogs.open_bookmarks();
                     }
@@ -132,7 +139,10 @@ impl MenuBar {
                 });
                 ui.menu_button(text(locale, "debug-menu"), |ui| {
                     ui.add_enabled_ui(player.is_some(), |ui| {
-                        if Button::new(text(locale, "debug-menu-open-stage")).ui(ui).clicked() {
+                        if Button::new(text(locale, "debug-menu-open-stage"))
+                            .ui(ui)
+                            .clicked()
+                        {
                             ui.close();
                             if let Some(player) = &mut player {
                                 player.debug_ui().queue_message(DebugMessage::TrackStage);
@@ -141,38 +151,62 @@ impl MenuBar {
                         if let Some(player) = &mut player {
                             let mut has_root_movie_clip = false;
                             player.mutate_with_update_context(|ctx| {
-                                has_root_movie_clip = matches!(ctx.stage.root_clip(), Some(DisplayObject::MovieClip(_)));
+                                has_root_movie_clip = matches!(
+                                    ctx.stage.root_clip(),
+                                    Some(DisplayObject::MovieClip(_))
+                                );
                             });
-                            let button = Button::new(text(locale, "debug-menu-open-root-movie-clip"));
+                            let button =
+                                Button::new(text(locale, "debug-menu-open-root-movie-clip"));
                             if ui.add_enabled(has_root_movie_clip, button).clicked() {
                                 ui.close();
-                                player.debug_ui().queue_message(DebugMessage::TrackRootMovieClip);
+                                player
+                                    .debug_ui()
+                                    .queue_message(DebugMessage::TrackRootMovieClip);
                             }
                         }
                         ui.separator();
-                        if Button::new(text(locale, "debug-menu-open-movie")).ui(ui).clicked() {
+                        if Button::new(text(locale, "debug-menu-open-movie"))
+                            .ui(ui)
+                            .clicked()
+                        {
                             ui.close();
                             if let Some(player) = &mut player {
-                                player.debug_ui().queue_message(DebugMessage::TrackTopLevelMovie);
+                                player
+                                    .debug_ui()
+                                    .queue_message(DebugMessage::TrackTopLevelMovie);
                             }
                         }
-                        if Button::new(text(locale, "debug-menu-open-movie-list")).ui(ui).clicked() {
+                        if Button::new(text(locale, "debug-menu-open-movie-list"))
+                            .ui(ui)
+                            .clicked()
+                        {
                             ui.close();
                             if let Some(player) = &mut player {
-                                player.debug_ui().queue_message(DebugMessage::ShowKnownMovies);
+                                player
+                                    .debug_ui()
+                                    .queue_message(DebugMessage::ShowKnownMovies);
                             }
                         }
-                        if Button::new(text(locale, "debug-menu-open-domain-list")).ui(ui).clicked() {
+                        if Button::new(text(locale, "debug-menu-open-domain-list"))
+                            .ui(ui)
+                            .clicked()
+                        {
                             ui.close();
                             if let Some(player) = &mut player {
                                 player.debug_ui().queue_message(DebugMessage::ShowDomains);
                             }
                         }
                         ui.separator();
-                        if Button::new(text(locale, "debug-menu-search-display-objects")).ui(ui).clicked() {
+                        if Button::new(text(locale, "debug-menu-search-display-objects"))
+                            .ui(ui)
+                            .clicked()
+                        {
                             ui.close();
                             if let Some(player) = &mut player {
-                                player.debug_ui().queue_message(DebugMessage::SearchForDisplayObject);
+                                player
+                                    .debug_ui()
+                                    .queue_message(DebugMessage::SearchForDisplayObject);
                             }
                         }
                     });
@@ -182,12 +216,18 @@ impl MenuBar {
                         self.launch_website(ui, "https://discord.gg/ruffle");
                     }
                     if ui.button(text(locale, "help-menu-report-a-bug")).clicked() {
-                        self.launch_website(ui, "https://github.com/ruffle-rs/ruffle/issues/new?assignees=&labels=bug&projects=&template=bug_report.yml");
+                        self.launch_website(ui, &format!("{}/issues/new", crate::REPOSITORY));
                     }
-                    if ui.button(text(locale, "help-menu-sponsor-development")).clicked() {
+                    if ui
+                        .button(text(locale, "help-menu-sponsor-development"))
+                        .clicked()
+                    {
                         self.launch_website(ui, "https://opencollective.com/ruffle/");
                     }
-                    if ui.button(text(locale, "help-menu-translate-ruffle")).clicked() {
+                    if ui
+                        .button(text(locale, "help-menu-translate-ruffle"))
+                        .clicked()
+                    {
                         self.launch_website(ui, "https://crowdin.com/project/ruffle");
                     }
                     ui.separator();

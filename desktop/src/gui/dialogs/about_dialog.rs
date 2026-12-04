@@ -45,10 +45,7 @@ pub fn show_about_dialog(locale: &LanguageIdentifier, egui_ctx: &egui::Context) 
                         let sha = env!("VERGEN_GIT_SHA");
                         if sha != VERGEN_UNKNOWN {
                             ui.label(text(locale, "about-ruffle-commit-ref"));
-                            ui.hyperlink_to(
-                                sha,
-                                format!("https://github.com/ruffle-rs/ruffle/commit/{sha}"),
-                            );
+                            ui.hyperlink_to(sha, format!("{}/commit/{sha}", crate::REPOSITORY));
                             ui.end_row();
                         }
 
@@ -75,10 +72,7 @@ pub fn show_about_dialog(locale: &LanguageIdentifier, egui_ctx: &egui::Context) 
                         text(locale, "about-ruffle-visit-website"),
                         "https://ruffle.rs",
                     );
-                    ui.hyperlink_to(
-                        text(locale, "about-ruffle-visit-github"),
-                        "https://github.com/ruffle-rs/ruffle/",
-                    );
+                    ui.hyperlink_to(text(locale, "about-ruffle-visit-github"), crate::REPOSITORY);
                     ui.hyperlink_to(
                         text(locale, "about-ruffle-visit-discord"),
                         "https://discord.gg/ruffle",
