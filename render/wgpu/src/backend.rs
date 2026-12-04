@@ -420,6 +420,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 self.active_frame.submit_direct(&self.descriptors);
             }
         }
+        self.chunk_buffers.end_frame();
         self.end_frame_resources();
         self.profiler
             .end_frame()

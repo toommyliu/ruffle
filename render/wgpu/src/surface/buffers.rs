@@ -51,6 +51,12 @@ impl ChunkBuffers {
         self.batches.push(batch);
     }
 
+    pub fn end_frame(&mut self) {
+        for batch in &mut self.batches {
+            batch.end_frame();
+        }
+    }
+
     pub fn drop_lists(&mut self) {
         self.lists = Vec::new();
         self.batches = Vec::new();

@@ -189,6 +189,8 @@ pub struct DrawBatch {
     /// Levels past `used` are empty, kept with their vectors for later batches.
     levels: Vec<BatchLevel>,
     used: usize,
+    /// The most levels any of the frame's flushes used.
+    peak_levels: usize,
     spare_masked: Vec<Vec<MaskedItem>>,
     tile_levels: Vec<u16>,
     /// The highest level and the sum of levels of each tile column, then each tile row, of a draw.
@@ -205,6 +207,8 @@ pub struct DrawBatch {
 struct BatchLevel {
     copies: Vec<PixelRegion>,
     items: Vec<BatchItem>,
+    /// The most items any of the frame's flushes put here.
+    peak: usize,
 }
 
 enum BatchItem {
@@ -483,6 +487,15 @@ impl DrawBatch {
         self.levels = levels;
     }
 
+    /// Every surface at a nesting depth shares a batch, so its vectors are sized to the frame's
+    /// largest use rather than to whichever surface flushed last.
+    pub fn end_frame(&mut self) {
+        self.levels.truncate(mem::take(&mut self.peak_levels));
+        for level in &mut self.levels {
+            shrink_to_last_use(&mut level.items, mem::take(&mut level.peak));
+        }
+    }
+
     fn masked_block(&mut self) -> MaskedBlock {
         MaskedBlock {
             items: self.spare_masked.pop().unwrap_or_default(),
@@ -649,9 +662,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                     }
                 }
             }
-            shrink_to_last_use(&mut level.items, level_len);
+            level.peak = level.peak.max(level_len);
         }
-        levels.truncate(used);
+        self.batch.peak_levels = self.batch.peak_levels.max(used);
         self.batch.return_levels(levels);
     }
 
