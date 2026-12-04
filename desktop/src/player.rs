@@ -21,7 +21,6 @@ use ruffle_frontend_utils::bundle::{Bundle, BundleError};
 use ruffle_frontend_utils::content::{ContentDescriptor, PlayingContent};
 use ruffle_frontend_utils::player_options::PlayerOptions;
 use ruffle_frontend_utils::recents::Recent;
-use ruffle_render::backend::RenderBackend;
 use ruffle_render::quality::StageQuality;
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::clap::PowerPreference;
@@ -288,7 +287,9 @@ impl ActivePlayer {
         {
             renderer.set_max_sample_count(samples);
         }
-        RENDER_INFO.with(|i| *i.borrow_mut() = Some(renderer.debug_info().to_string()));
+        let adapter = renderer.descriptors().adapter.get_info();
+        RENDER_INFO
+            .with(|i| *i.borrow_mut() = Some(format!("{} ({:?})", adapter.name, adapter.backend)));
 
         if opt.player.dummy_external_interface.unwrap_or_default() {
             builder = builder.with_external_interface(Box::new(DesktopExternalInterfaceProvider {

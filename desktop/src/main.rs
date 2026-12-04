@@ -9,6 +9,7 @@
 mod app;
 mod backends;
 mod cli;
+mod crash;
 mod custom_event;
 mod dbus;
 mod gui;
@@ -26,27 +27,20 @@ mod windows;
 use crate::preferences::GlobalPreferences;
 use anyhow::{Context, Error};
 use app::App;
-use chrono::Utc;
 #[cfg(feature = "shell-completions")]
 use clap::CommandFactory;
 use clap::Parser;
 use cli::Opt;
-use rfd::MessageDialogResult;
 use ruffle_core::StaticCallstack;
 use ruffle_core::backend::navigator::SocketMode;
 use std::cell::RefCell;
 use std::env;
 use std::fs::File;
-use std::panic::PanicHookInfo;
-use std::path::PathBuf;
-use std::sync::OnceLock;
 use tracing_appender::non_blocking::NonBlockingBuilder;
 use tracing_subscriber::fmt::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
-
-static CRASH_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
 thread_local! {
     static CALLSTACK: RefCell<Option<StaticCallstack>> = RefCell::default();
@@ -77,94 +71,8 @@ static RUFFLE_VERSION: &str = concat!(
     ")"
 );
 
-fn truncate_to_line_boundary(text: String, max_len: usize) -> String {
-    if text.len() <= max_len {
-        return text;
-    }
-    let mut truncated = String::with_capacity(max_len + 10);
-    for line in text.lines() {
-        if truncated.len() + line.len() > max_len {
-            break;
-        }
-        truncated.push_str(line);
-        truncated.push('\n');
-    }
-    format!("{truncated}[...]")
-}
-
-fn panic_hook(info: &PanicHookInfo) {
-    let mut callstack = None;
-    CALLSTACK.with(|c| {
-        if let Some(c) = &*c.borrow() {
-            c.avm2(|c| callstack = Some(c.to_string()));
-        }
-    });
-    if let Some(callstack) = &callstack {
-        println!("AVM2 stack trace: {callstack}");
-    }
-    let swf_name = SWF_INFO.with(|i| i.take());
-    let render_info = RENDER_INFO.with(|i| i.take());
-
-    let backtrace = std::backtrace::Backtrace::force_capture();
-    let panic_text = format!("```\n{info}\n\nStack trace:\n{backtrace}\n```");
-    let mut extra_info = vec![];
-    if let Some(swf_name) = &swf_name {
-        extra_info.push(format!("Filename: {swf_name}\n"));
-    }
-    if let Some(callstack) = &callstack {
-        extra_info.push(format!("### AVM2 Callstack\n```{callstack}\n```\n"));
-    }
-    if let Some(render_info) = &render_info {
-        extra_info.push(format!("### Render Info\n{render_info}\n"));
-    }
-    let extra_info = extra_info.join("\n");
-
-    let report = format!(
-        "Ruffle {RUFFLE_VERSION} on {}\n\n{panic_text}\n\n{extra_info}",
-        os_info::get()
-    );
-    let crash_file = CRASH_DIRECTORY.get().and_then(|directory| {
-        let path = directory.join(Utc::now().format("crash_%F_%H-%M-%S.md").to_string());
-        std::fs::write(&path, &report).ok().map(|()| path)
-    });
-    let saved = crash_file
-        .map(|path| format!("A crash report was saved to {}.\n\n", path.display()))
-        .unwrap_or_default();
-
-    let message = info.payload_as_str().unwrap_or("panic occurred");
-
-    if rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Error)
-        .set_title("Ruffle")
-        .set_description(format!(
-            "Ruffle has encountered a fatal error, this is a bug.\n\n\
-            {message}\n\n\
-            {saved}\
-            Please report this to us so that we can fix it. Thank you!\n\
-            Pressing Yes will open a browser window."
-        ))
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show()
-        == MessageDialogResult::Yes
-    {
-        let title = swf_name.map_or_else(|| "Crash".to_string(), |name| format!("Crash on {name}"));
-        // The URL cannot be too long.
-        let body = truncate_to_line_boundary(report, 4096);
-        if let Ok(url) = Url::parse_with_params(
-            &format!("{REPOSITORY}/issues/new"),
-            [("title", title), ("body", body)],
-        ) {
-            let _ = webbrowser::open(url.as_str());
-        }
-    }
-}
-
 fn main() -> Result<(), Error> {
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        prev_hook(info);
-        panic_hook(info);
-    }));
+    crash::install();
 
     #[cfg(windows)]
     let _console = windows::Console::attach();
@@ -190,7 +98,7 @@ fn main() -> Result<(), Error> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _ = CRASH_DIRECTORY.set(logs_path.clone());
+    let _ = crash::DIRECTORY.set(logs_path.clone());
     if let Err(err) = migrate_logs(&preferences, logs_path) {
         tracing::warn!("Failed to migrate logs: {}", err);
     }

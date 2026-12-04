@@ -4936,6 +4936,7 @@ dependencies = [
  "futures",
  "gilrs",
  "image",
+ "libc",
  "memmap2",
  "os_info",
  "rand",
