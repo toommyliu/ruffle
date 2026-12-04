@@ -26,6 +26,7 @@ mod windows;
 use crate::preferences::GlobalPreferences;
 use anyhow::{Context, Error};
 use app::App;
+use chrono::Utc;
 #[cfg(feature = "shell-completions")]
 use clap::CommandFactory;
 use clap::Parser;
@@ -37,11 +38,15 @@ use std::cell::RefCell;
 use std::env;
 use std::fs::File;
 use std::panic::PanicHookInfo;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use tracing_appender::non_blocking::NonBlockingBuilder;
 use tracing_subscriber::fmt::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
+
+static CRASH_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
 thread_local! {
     static CALLSTACK: RefCell<Option<StaticCallstack>> = RefCell::default();
@@ -86,11 +91,43 @@ fn truncate_to_line_boundary(text: String, max_len: usize) -> String {
 }
 
 fn panic_hook(info: &PanicHookInfo) {
-    CALLSTACK.with(|callstack| {
-        if let Some(callstack) = &*callstack.borrow() {
-            callstack.avm2(|callstack| println!("AVM2 stack trace: {callstack}"))
+    let mut callstack = None;
+    CALLSTACK.with(|c| {
+        if let Some(c) = &*c.borrow() {
+            c.avm2(|c| callstack = Some(c.to_string()));
         }
     });
+    if let Some(callstack) = &callstack {
+        println!("AVM2 stack trace: {callstack}");
+    }
+    let swf_name = SWF_INFO.with(|i| i.take());
+    let render_info = RENDER_INFO.with(|i| i.take());
+
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    let panic_text = format!("```\n{info}\n\nStack trace:\n{backtrace}\n```");
+    let mut extra_info = vec![];
+    if let Some(swf_name) = &swf_name {
+        extra_info.push(format!("Filename: {swf_name}\n"));
+    }
+    if let Some(callstack) = &callstack {
+        extra_info.push(format!("### AVM2 Callstack\n```{callstack}\n```\n"));
+    }
+    if let Some(render_info) = &render_info {
+        extra_info.push(format!("### Render Info\n{render_info}\n"));
+    }
+    let extra_info = extra_info.join("\n");
+
+    let crash_file = CRASH_DIRECTORY.get().and_then(|directory| {
+        let path = directory.join(Utc::now().format("crash_%F_%H-%M-%S.md").to_string());
+        let report = format!(
+            "Ruffle {RUFFLE_VERSION} on {}\n\n{panic_text}\n\n{extra_info}",
+            os_info::get()
+        );
+        std::fs::write(&path, report).ok().map(|()| path)
+    });
+    let saved = crash_file
+        .map(|path| format!("A crash report was saved to {}.\n\n", path.display()))
+        .unwrap_or_default();
 
     let message = info.payload_as_str().unwrap_or("panic occurred");
 
@@ -100,6 +137,7 @@ fn panic_hook(info: &PanicHookInfo) {
         .set_description(format!(
             "Ruffle has encountered a fatal error, this is a bug.\n\n\
             {message}\n\n\
+            {saved}\
             Please report this to us so that we can fix it. Thank you!\n\
             Pressing Yes will open a browser window."
         ))
@@ -107,9 +145,6 @@ fn panic_hook(info: &PanicHookInfo) {
         .show()
         == MessageDialogResult::Yes
     {
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        let panic_text = format!("```\n{info}\n\nStack trace:\n{backtrace}\n```");
-
         // The URL cannot be too long.
         let panic_text = truncate_to_line_boundary(panic_text, 2048);
 
@@ -119,27 +154,11 @@ fn panic_hook(info: &PanicHookInfo) {
             ("operating_system", os_info::get().to_string()),
             ("ruffle_version", RUFFLE_VERSION.to_string()),
         ];
-        let mut extra_info = vec![];
-        SWF_INFO.with(|i| {
-            if let Some(swf_name) = i.take() {
-                extra_info.push(format!("Filename: {swf_name}\n"));
-                params.push(("title", format!("Crash on {swf_name}")));
-            }
-        });
-        CALLSTACK.with(|callstack| {
-            if let Some(callstack) = &*callstack.borrow() {
-                callstack.avm2(|callstack| {
-                    extra_info.push(format!("### AVM2 Callstack\n```{callstack}\n```\n"));
-                });
-            }
-        });
-        RENDER_INFO.with(|i| {
-            if let Some(render_info) = i.take() {
-                extra_info.push(format!("### Render Info\n{render_info}\n"));
-            }
-        });
+        if let Some(swf_name) = swf_name {
+            params.push(("title", format!("Crash on {swf_name}")));
+        }
         if !extra_info.is_empty() {
-            params.push(("extra_info", extra_info.join("\n")));
+            params.push(("extra_info", extra_info));
         }
         if let Ok(url) = Url::parse_with_params(
             "https://github.com/ruffle-rs/ruffle/issues/new?assignees=&labels=bug&template=crash_report.yml",
@@ -181,6 +200,7 @@ fn main() -> Result<(), Error> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _ = CRASH_DIRECTORY.set(logs_path.clone());
     if let Err(err) = migrate_logs(&preferences, logs_path) {
         tracing::warn!("Failed to migrate logs: {}", err);
     }
