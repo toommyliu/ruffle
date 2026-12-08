@@ -11,7 +11,7 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_render::backend::ShapeHandle;
+use ruffle_render::backend::{Registered, ShapeHandle};
 use ruffle_render::commands::CommandHandler;
 use std::cell::{RefCell, RefMut};
 use std::sync::Arc;
@@ -190,7 +190,7 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
 
 /// A precalculated intermediate frame for a morph shape.
 struct Frame {
-    shape_handle: Option<ShapeHandle>,
+    shape_handle: Registered<ShapeHandle>,
     shape: swf::Shape,
     bounds: Rectangle<Twips>,
 }
@@ -231,20 +231,16 @@ impl MorphShapeShared {
     /// Retrieves the `ShapeHandle` for the given ratio.
     /// Lazily initializes and tessellates the shape if it does not yet exist.
     fn get_shape<'gc>(&self, context: &mut RenderContext<'_, 'gc>, ratio: u16) -> ShapeHandle {
-        let mut frame = self.get_frame(ratio);
-        if let Some(handle) = frame.shape_handle.clone() {
-            handle
-        } else {
-            let library = context
-                .library
-                .library_for_movie(self.movie.clone())
-                .unwrap();
-            let handle = context
-                .renderer
-                .register_shape((&frame.shape).into(), &MovieLibrarySource { library });
-            frame.shape_handle = Some(handle.clone());
-            handle
-        }
+        let frame = self.get_frame(ratio);
+        frame
+            .shape_handle
+            .get_or_register(context.renderer, |renderer| {
+                let library = context
+                    .library
+                    .library_for_movie(self.movie.clone())
+                    .unwrap();
+                renderer.register_shape((&frame.shape).into(), &MovieLibrarySource { library })
+            })
     }
 
     fn build_morph_frame(&self, ratio: u16) -> Frame {
@@ -373,7 +369,7 @@ impl MorphShapeShared {
         };
 
         Frame {
-            shape_handle: None,
+            shape_handle: Registered::default(),
             shape,
             bounds,
         }

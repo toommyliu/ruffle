@@ -1,24 +1,24 @@
 use crate::context::RenderContext;
 use crate::tessellation_cache::SlicedTessellation;
-use ruffle_render::backend::{RenderBackend, ShapeHandle};
-use ruffle_render::bitmap::{BitmapHandle, BitmapInfo, BitmapSize, BitmapSource};
+use ruffle_render::backend::{Registered, RenderBackend, ShapeHandle};
+use ruffle_render::bitmap::{BitmapHandle, BitmapSize, BitmapSource};
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::matrix::Matrix;
 use ruffle_render::scale9::Scale9;
 use ruffle_render::shape_utils::{
     DistilledShape, DrawCommand, DrawPath, FillRule, cubic_curve_bounds, quadratic_curve_bounds,
 };
-use std::cell::OnceCell;
+use std::rc::Rc;
 use swf::{FillStyle, LineStyle, Point, Rectangle, Twips};
 
 #[derive(Clone, Debug)]
 pub struct Drawing {
-    render_handle: OnceCell<ShapeHandle>,
+    render_handle: Registered<ShapeHandle>,
     sliced: SlicedTessellation,
     shape_bounds: Rectangle<Twips>,
     edge_bounds: Rectangle<Twips>,
     paths: Vec<DrawingPath>,
-    bitmaps: Vec<BitmapInfo>,
+    bitmaps: Vec<DrawingBitmap>,
     current_fill: Option<DrawingFill>,
     current_line: Option<DrawingLine>,
     pending_lines: Vec<DrawingLine>,
@@ -38,7 +38,7 @@ impl Default for Drawing {
 impl Drawing {
     pub fn new() -> Self {
         Self {
-            render_handle: OnceCell::new(),
+            render_handle: Registered::default(),
             sliced: Default::default(),
             shape_bounds: Default::default(),
             edge_bounds: Default::default(),
@@ -56,7 +56,7 @@ impl Drawing {
 
     pub fn from_swf_shape(shape: &swf::Shape) -> Self {
         let mut this = Self {
-            render_handle: OnceCell::new(),
+            render_handle: Registered::default(),
             sliced: Default::default(),
             shape_bounds: shape.shape_bounds,
             edge_bounds: shape.edge_bounds,
@@ -112,7 +112,7 @@ impl Drawing {
 
     fn mark_dirty(&mut self) {
         self.is_empty = false;
-        self.render_handle.take();
+        self.render_handle.clear();
         self.sliced.clear();
     }
 
@@ -169,7 +169,7 @@ impl Drawing {
         self.is_empty = true;
 
         // An empty drawing doesn't need to hold onto a `ShapeHandle`.
-        self.render_handle.take();
+        self.render_handle.clear();
         self.sliced.clear();
     }
 
@@ -241,7 +241,7 @@ impl Drawing {
         self.mark_dirty()
     }
 
-    pub fn add_bitmap(&mut self, bitmap: BitmapInfo) -> u16 {
+    pub fn add_bitmap(&mut self, bitmap: DrawingBitmap) -> u16 {
         let id = self.bitmaps.len() as u16;
         self.bitmaps.push(bitmap);
         id
@@ -322,11 +322,9 @@ impl Drawing {
             return None;
         }
 
-        let handle = self
-            .render_handle
-            .get_or_init(|| renderer.register_shape(self.distilled(), self));
-
-        Some(handle.clone())
+        Some(self.render_handle.get_or_register(renderer, |renderer| {
+            renderer.register_shape(self.distilled(), self)
+        }))
     }
 
     pub fn render(&self, context: &mut RenderContext) {
@@ -344,11 +342,14 @@ impl Drawing {
         if self.is_empty {
             return;
         }
-        let handle = self.sliced.get_or_insert_with(scale9, to_grid, 1.0, || {
-            scale9.slice(self.distilled(), to_grid, |shape| {
-                context.renderer.register_shape(shape, self)
-            })
-        });
+        let renderer = context.renderer.id();
+        let handle = self
+            .sliced
+            .get_or_insert_with(renderer, scale9, to_grid, 1.0, || {
+                scale9.slice(self.distilled(), to_grid, |shape| {
+                    context.renderer.register_shape(shape, self)
+                })
+            });
         if let Some(handle) = handle {
             let mut transform = context.transform_stack.transform();
             transform.matrix *= unscale;
@@ -459,9 +460,16 @@ impl BitmapSource for Drawing {
             height: bm.height,
         })
     }
-    fn bitmap_handle(&self, id: u16, _backend: &mut dyn RenderBackend) -> Option<BitmapHandle> {
-        self.bitmaps.get(id as usize).map(|bm| bm.handle.clone())
+    fn bitmap_handle(&self, id: u16, backend: &mut dyn RenderBackend) -> Option<BitmapHandle> {
+        self.bitmaps.get(id as usize)?.handle.get(backend.id())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct DrawingBitmap {
+    pub handle: Rc<Registered<BitmapHandle>>,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone)]

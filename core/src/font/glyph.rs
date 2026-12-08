@@ -4,9 +4,9 @@ use crate::font::FontAtlasGlyph;
 use crate::prelude::*;
 use crate::tag_utils::SwfSlice;
 use ruffle_render::backend::null::NullBitmapSource;
-use ruffle_render::backend::{RenderBackend, ShapeHandle};
+use ruffle_render::backend::{Registered, RenderBackend, ShapeHandle};
 use ruffle_render::transform::Transform;
-use std::cell::{OnceCell, Ref, RefCell};
+use std::cell::{Ref, RefCell};
 
 #[derive(Debug, Clone)]
 enum SwfGlyphOrShape {
@@ -14,19 +14,19 @@ enum SwfGlyphOrShape {
     Shape {
         shape: swf::Shape,
         // Handle to registered shape, loaded lazily on first render of this glyph.
-        handle: Option<ShapeHandle>,
+        handle: Registered<ShapeHandle>,
     },
     Poisoned,
 }
 
 impl SwfGlyphOrShape {
-    fn shape(&mut self) -> (&mut swf::Shape, &mut Option<ShapeHandle>) {
+    fn shape(&mut self) -> (&mut swf::Shape, &mut Registered<ShapeHandle>) {
         if let Self::Glyph(_) = self
             && let Self::Glyph(glyph) = core::mem::replace(self, Self::Poisoned)
         {
             *self = Self::Shape {
                 shape: ruffle_render::shape_utils::swf_glyph_to_shape(glyph),
-                handle: None,
+                handle: Registered::default(),
             };
         }
 
@@ -59,7 +59,7 @@ impl GlyphRenderData {
 struct EncodedGlyph {
     shape: SwfSlice,
     bounds: Option<Rectangle<Twips>>,
-    handle: OnceCell<ShapeHandle>,
+    handle: Registered<ShapeHandle>,
 }
 
 impl EncodedGlyph {
@@ -124,18 +124,16 @@ impl GlyphShape {
             GlyphShape::Swf(glyph) => {
                 let mut glyph = glyph.borrow_mut();
                 let (shape, handle) = glyph.shape();
-                handle.get_or_insert_with(|| {
-                    renderer.register_shape((&*shape).into(), &NullBitmapSource)
-                });
-                handle.clone().map(GlyphRenderData::from_shape)
+                Some(GlyphRenderData::from_shape(
+                    handle.get_or_register(renderer, |renderer| {
+                        renderer.register_shape((&*shape).into(), &NullBitmapSource)
+                    }),
+                ))
             }
             GlyphShape::Encoded(glyph) => Some(GlyphRenderData::from_shape(
-                glyph
-                    .handle
-                    .get_or_init(|| {
-                        renderer.register_shape((&glyph.decode()).into(), &NullBitmapSource)
-                    })
-                    .clone(),
+                glyph.handle.get_or_register(renderer, |renderer| {
+                    renderer.register_shape((&glyph.decode()).into(), &NullBitmapSource)
+                }),
             )),
             GlyphShape::Drawing(drawing) => drawing
                 .register_or_replace(renderer)
@@ -198,7 +196,7 @@ impl Glyph {
             shape: GlyphShape::Encoded(Box::new(EncodedGlyph {
                 shape,
                 bounds: swf_glyph.bounds,
-                handle: OnceCell::new(),
+                handle: Registered::default(),
             })),
             character,
         }

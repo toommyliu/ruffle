@@ -75,13 +75,7 @@ pub fn begin_bitmap_fill<'gc>(
         let is_repeating = args.get_bool(2);
         let is_smoothed = args.get_bool(3);
 
-        let handle = bitmap.bitmap_handle(activation.gc(), activation.context.renderer);
-
-        let bitmap = ruffle_render::bitmap::BitmapInfo {
-            handle,
-            width: bitmap.width(),
-            height: bitmap.height(),
-        };
+        let bitmap = bitmap.drawing_bitmap(activation.context);
         let scale_matrix = Matrix::scale(
             (Twips::TWIPS_PER_PIXEL as i16).into(),
             (Twips::TWIPS_PER_PIXEL as i16).into(),
@@ -1327,13 +1321,7 @@ pub fn line_bitmap_style<'gc>(
         let is_repeating = args.get_bool(2);
         let is_smoothed = args.get_bool(3);
 
-        let handle = bitmap.bitmap_handle(activation.gc(), activation.context.renderer);
-
-        let bitmap = ruffle_render::bitmap::BitmapInfo {
-            handle,
-            width: bitmap.width(),
-            height: bitmap.height(),
-        };
+        let bitmap = bitmap.drawing_bitmap(activation.context);
         let scale_matrix = Matrix::scale(
             (Twips::TWIPS_PER_PIXEL as i16).into(),
             (Twips::TWIPS_PER_PIXEL as i16).into(),
@@ -1801,13 +1789,7 @@ fn handle_bitmap_fill<'gc>(
         .get_slot(graphics_bitmap_fill_slots::SMOOTH)
         .coerce_to_boolean();
 
-    let handle = bitmap_data.bitmap_handle(activation.gc(), activation.context.renderer);
-
-    let bitmap = ruffle_render::bitmap::BitmapInfo {
-        handle,
-        width: bitmap_data.width(),
-        height: bitmap_data.height(),
-    };
+    let bitmap = bitmap_data.drawing_bitmap(activation.context);
 
     let scale_matrix = Matrix::scale(
         (Twips::TWIPS_PER_PIXEL as i16).into(),

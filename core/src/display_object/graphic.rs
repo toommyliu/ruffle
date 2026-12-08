@@ -17,8 +17,8 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_render::backend::ShapeHandle;
 use ruffle_render::backend::null::NullBitmapSource;
+use ruffle_render::backend::{Registered, ShapeHandle};
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::scale9::Scale9;
 use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
@@ -85,7 +85,7 @@ impl<'gc> GraphicDefinition<'gc> {
             id: header.id,
             shape_bounds: header.shape_bounds,
             edge_bounds: header.edge_bounds,
-            fallback_handle: OnceCell::new(),
+            fallback_handle: Registered::default(),
             has_records: header.has_records,
             shape: Default::default(),
             tag,
@@ -146,7 +146,7 @@ impl<'gc> Graphic<'gc> {
             id: 0,
             shape_bounds: Default::default(),
             edge_bounds: Default::default(),
-            fallback_handle: OnceCell::new(),
+            fallback_handle: Registered::default(),
             has_records: false,
             shape: Default::default(),
             tag: SwfSlice::empty(context.root_swf.clone()),
@@ -173,7 +173,7 @@ impl<'gc> Graphic<'gc> {
     ) -> Option<ShapeHandle> {
         self.0
             .sliced
-            .get_or_insert_with(scale9, to_grid, scale, || {
+            .get_or_insert_with(context.renderer.id(), scale9, to_grid, scale, || {
                 let shared = self.0.shared.get();
                 let shape = shared.shape(context.library.decoded_shapes_mut());
                 let library = context
@@ -199,7 +199,11 @@ impl<'gc> Graphic<'gc> {
         // cached tessellation from another instance at a similar scale.
         let shared = self.0.shared.get();
 
-        if let Some(handle) = shared.scaled_handle.borrow().find(current_scale) {
+        if let Some(handle) = shared
+            .scaled_handle
+            .borrow()
+            .find(context.renderer.id(), current_scale)
+        {
             return handle;
         }
 
@@ -220,19 +224,16 @@ impl<'gc> Graphic<'gc> {
                     current_scale,
                     cache.len()
                 );
-                cache.insert(current_scale, new_handle.clone());
+                cache.insert(context.renderer.id(), current_scale, new_handle.clone());
             }
 
             new_handle
         } else {
             shared
                 .fallback_handle
-                .get_or_init(|| {
-                    context
-                        .renderer
-                        .register_shape((&*shape).into(), &NullBitmapSource)
+                .get_or_register(context.renderer, |renderer| {
+                    renderer.register_shape((&*shape).into(), &NullBitmapSource)
                 })
-                .clone()
         }
     }
 }
@@ -420,7 +421,7 @@ struct GraphicShared {
     shape: Rc<Expiring<swf::Shape>>,
     tag: SwfSlice,
     tag_version: u8,
-    fallback_handle: OnceCell<ShapeHandle>,
+    fallback_handle: Registered<ShapeHandle>,
     shape_bounds: Rectangle<Twips>,
     edge_bounds: Rectangle<Twips>,
     #[collect(require_static)]

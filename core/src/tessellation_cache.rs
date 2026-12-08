@@ -1,4 +1,4 @@
-use ruffle_render::backend::ShapeHandle;
+use ruffle_render::backend::{RendererId, ShapeHandle};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::scale9::Scale9;
 use std::cell::RefCell;
@@ -19,18 +19,23 @@ const RETESSELLATION_CACHE_SIZE: usize = 4;
 /// for a scale it has already covered.
 #[derive(Clone, Debug)]
 pub(crate) struct TessellationCache {
+    renderer: Option<RendererId>,
     entries: [Option<(f32, ShapeHandle)>; RETESSELLATION_CACHE_SIZE],
 }
 
 impl TessellationCache {
     pub(crate) fn new() -> Self {
         Self {
+            renderer: None,
             entries: std::array::from_fn(|_| None),
         }
     }
 
     /// The coarsest cached tessellation that covers `target_scale`.
-    pub(crate) fn find(&self, target_scale: f32) -> Option<ShapeHandle> {
+    pub(crate) fn find(&self, renderer: RendererId, target_scale: f32) -> Option<ShapeHandle> {
+        if self.renderer != Some(renderer) {
+            return None;
+        }
         self.entries
             .iter()
             .flatten()
@@ -39,7 +44,13 @@ impl TessellationCache {
             .map(|(_, handle)| handle.clone())
     }
 
-    pub(crate) fn insert(&mut self, scale: f32, handle: ShapeHandle) {
+    pub(crate) fn insert(&mut self, renderer: RendererId, scale: f32, handle: ShapeHandle) {
+        if self.renderer != Some(renderer) {
+            *self = Self {
+                renderer: Some(renderer),
+                ..Self::new()
+            };
+        }
         let scale_of = |entry: &Option<(f32, ShapeHandle)>| {
             entry
                 .as_ref()
@@ -67,6 +78,7 @@ pub(crate) struct SlicedTessellation(RefCell<Option<Box<Sliced>>>);
 
 #[derive(Clone, Debug)]
 struct Sliced {
+    renderer: RendererId,
     scale9: Scale9,
     to_grid: Matrix,
     scale: f32,
@@ -76,6 +88,7 @@ struct Sliced {
 impl SlicedTessellation {
     pub(crate) fn get_or_insert_with(
         &self,
+        renderer: RendererId,
         scale9: &Scale9,
         to_grid: Matrix,
         scale: f32,
@@ -83,7 +96,8 @@ impl SlicedTessellation {
     ) -> Option<ShapeHandle> {
         if let Some(sliced) = &*self.0.borrow() {
             let ratio = f32::abs(scale / sliced.scale);
-            if sliced.scale9 == *scale9
+            if sliced.renderer == renderer
+                && sliced.scale9 == *scale9
                 && sliced.to_grid == to_grid
                 && (RETESSELLATION_SCALE_THRESHOLD_INVERSE..=RETESSELLATION_SCALE_THRESHOLD)
                     .contains(&ratio)
@@ -93,6 +107,7 @@ impl SlicedTessellation {
         }
         let handle = tessellate()?;
         *self.0.borrow_mut() = Some(Box::new(Sliced {
+            renderer,
             scale9: *scale9,
             to_grid,
             scale,

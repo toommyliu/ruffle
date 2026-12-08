@@ -1,10 +1,11 @@
 use crate::avm2::object::BitmapDataObject;
-use crate::context::RenderContext;
+use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectWeak, TDisplayObject};
+use crate::drawing::DrawingBitmap;
 use bitflags::bitflags;
 use gc_arena::lock::GcRefLock;
 use gc_arena::{Collect, Gc, Mutation};
-use ruffle_render::backend::RenderBackend;
+use ruffle_render::backend::{Registered, RenderBackend};
 use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, PixelRegion, PixelSnapping, SyncHandle,
 };
@@ -12,6 +13,7 @@ use ruffle_wstr::WStr;
 use std::cell::Ref;
 use std::fmt::Debug;
 use std::ops::Range;
+use std::rc::Rc;
 use swf::{Rectangle, Twips};
 use tracing::instrument;
 
@@ -361,6 +363,38 @@ impl<'gc> BitmapData<'gc> {
     pub fn ptr_eq(&self, other: BitmapData<'gc>) -> bool {
         self.0.ptr_eq(other.0)
     }
+
+    pub fn as_ptr(&self) -> *const () {
+        self.0.as_ptr()
+    }
+
+    pub fn downgrade(&self) -> BitmapDataWeak<'gc> {
+        BitmapDataWeak(self.0.downgrade())
+    }
+
+    pub fn drawing_bitmap(&self, context: &mut UpdateContext<'gc>) -> DrawingBitmap {
+        self.bitmap_handle(context.gc(), context.renderer);
+        context.library.carry_bitmap(*self);
+        DrawingBitmap {
+            handle: self.0.handle_slot(),
+            width: self.width(),
+            height: self.height(),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Collect, Debug)]
+#[collect(no_drop)]
+pub struct BitmapDataWeak<'gc>(wrapper::BitmapRawDataWeak<'gc>);
+
+impl<'gc> BitmapDataWeak<'gc> {
+    pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<BitmapData<'gc>> {
+        self.0.upgrade(mc).map(BitmapData)
+    }
+
+    pub fn is_dropped(self) -> bool {
+        self.0.is_dropped()
+    }
 }
 
 #[derive(Collect)]
@@ -384,7 +418,7 @@ pub struct BitmapRawData<'gc> {
     /// This is lazily initialized; a value of `None` indicates that
     /// initialization has not yet happened.
     #[collect(require_static)]
-    bitmap_handle: Option<BitmapHandle>,
+    bitmap_handle: Rc<Registered<BitmapHandle>>,
 
     /// The AVM2 side of this `BitmapData`.
     ///
@@ -422,12 +456,13 @@ mod wrapper {
     use crate::context::RenderContext;
     use crate::display_object::DisplayObjectWeak;
     use gc_arena::barrier::Write;
-    use gc_arena::lock::GcRefLock;
-    use gc_arena::{Collect, Gc, Mutation};
-    use ruffle_render::backend::RenderBackend;
+    use gc_arena::lock::{GcRefLock, RefLock};
+    use gc_arena::{Collect, Gc, GcWeak, Mutation};
+    use ruffle_render::backend::{Registered, RenderBackend};
     use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
     use ruffle_render::commands::CommandHandler;
     use std::cell::Ref;
+    use std::rc::Rc;
 
     use super::{BitmapRawData, DirtyState, copy_pixels_to_bitmapdata};
 
@@ -463,9 +498,35 @@ mod wrapper {
     #[collect(no_drop)]
     pub struct BitmapRawDataWrapper<'gc>(GcRefLock<'gc, BitmapRawData<'gc>>);
 
+    #[derive(Copy, Clone, Collect, Debug)]
+    #[collect(no_drop)]
+    pub struct BitmapRawDataWeak<'gc>(GcWeak<'gc, RefLock<BitmapRawData<'gc>>>);
+
+    impl<'gc> BitmapRawDataWeak<'gc> {
+        pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<BitmapRawDataWrapper<'gc>> {
+            self.0.upgrade(mc).map(BitmapRawDataWrapper)
+        }
+
+        pub fn is_dropped(self) -> bool {
+            self.0.is_dropped()
+        }
+    }
+
     impl<'gc> BitmapRawDataWrapper<'gc> {
         pub fn new(data: GcRefLock<'gc, BitmapRawData<'gc>>) -> Self {
             BitmapRawDataWrapper(data)
+        }
+
+        pub fn downgrade(&self) -> BitmapRawDataWeak<'gc> {
+            BitmapRawDataWeak(Gc::downgrade(self.0))
+        }
+
+        pub fn as_ptr(&self) -> *const () {
+            Gc::as_ptr(self.0).cast()
+        }
+
+        pub fn handle_slot(&self) -> Rc<Registered<BitmapHandle>> {
+            self.0.borrow().bitmap_handle.clone()
         }
 
         // Creates a dummy BitmapData with no pixels or handle, marked as disposed.
@@ -481,7 +542,7 @@ mod wrapper {
                     height: 0,
                     transparency: false,
                     disposed: true,
-                    bitmap_handle: None,
+                    bitmap_handle: Default::default(),
                     avm2_object: None,
                     display_objects: vec![],
                     dirty_state: DirtyState::Clean,
@@ -504,7 +565,7 @@ mod wrapper {
                 height: data.height,
                 transparency: data.transparency,
                 disposed: data.disposed,
-                bitmap_handle: None,
+                bitmap_handle: Default::default(),
                 avm2_object: None,
                 display_objects: vec![],
                 // We have no GPU texture, so there's no need to mark as dirty
@@ -740,7 +801,7 @@ impl<'gc> BitmapRawData<'gc> {
             height,
             transparency,
             disposed: false,
-            bitmap_handle: None,
+            bitmap_handle: Default::default(),
             avm2_object: None,
             display_objects: vec![],
             dirty_state: DirtyState::Clean,
@@ -760,7 +821,7 @@ impl<'gc> BitmapRawData<'gc> {
             width,
             height,
             transparency,
-            bitmap_handle: None,
+            bitmap_handle: Default::default(),
             avm2_object: None,
             disposed: false,
             dirty_state: DirtyState::Clean,
@@ -778,7 +839,7 @@ impl<'gc> BitmapRawData<'gc> {
         self.width = 0;
         self.height = 0;
         self.pixels = Vec::new(); // free the CPU pixel buffer
-        self.bitmap_handle = None;
+        self.bitmap_handle = Default::default();
         // There's no longer a handle to update
         self.dirty_state = DirtyState::Clean;
         self.disposed = true;
@@ -788,8 +849,9 @@ impl<'gc> BitmapRawData<'gc> {
         &mut self,
         renderer: &mut dyn RenderBackend,
     ) -> Result<BitmapHandle, ruffle_render::error::Error> {
-        if let Some(ref handle) = self.bitmap_handle {
-            return Ok(handle.clone());
+        let renderer_id = renderer.id();
+        if let Some(handle) = self.bitmap_handle.get(renderer_id) {
+            return Ok(handle);
         }
 
         let bitmap = Bitmap::new(
@@ -801,7 +863,7 @@ impl<'gc> BitmapRawData<'gc> {
         let bitmap_handle = renderer.register_bitmap(bitmap);
         if let Ok(ref handle) = bitmap_handle {
             self.dirty_state = DirtyState::Clean;
-            self.bitmap_handle = Some(handle.clone());
+            self.bitmap_handle.set(renderer_id, handle.clone());
         }
         bitmap_handle
     }

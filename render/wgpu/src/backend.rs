@@ -73,6 +73,7 @@ pub fn create_wgpu_instance(
 }
 
 pub struct WgpuRenderBackend<T: RenderTarget> {
+    id: ruffle_render::backend::RendererId,
     textures: Textures,
     pub(crate) descriptors: Arc<Descriptors>,
     target: T,
@@ -335,6 +336,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let mesh_buffers = MeshBuffers::new(&descriptors.limits);
 
         Ok(Self {
+            id: ruffle_render::backend::RendererId::next(),
             textures: Textures::default(),
             descriptors,
             target,
@@ -1195,6 +1197,10 @@ impl<T: RenderTarget> Drop for WgpuRenderBackend<T> {
 }
 
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+    fn id(&self) -> ruffle_render::backend::RendererId {
+        self.id
+    }
+
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
         self.previous_frame = None;
         // Avoid panics from creating 0-sized framebuffers.

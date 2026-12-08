@@ -16,7 +16,64 @@ use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use swf::{Color, Rectangle, Twips};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RendererId(u64);
+
+impl RendererId {
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(Debug)]
+pub struct Registered<H>(RefCell<Option<(RendererId, H)>>);
+
+impl<H> Default for Registered<H> {
+    fn default() -> Self {
+        Self(RefCell::new(None))
+    }
+}
+
+impl<H: Clone> Clone for Registered<H> {
+    fn clone(&self) -> Self {
+        Self(RefCell::new(self.0.borrow().clone()))
+    }
+}
+
+impl<H: Clone> Registered<H> {
+    pub fn get(&self, renderer: RendererId) -> Option<H> {
+        match &*self.0.borrow() {
+            Some((id, handle)) if *id == renderer => Some(handle.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn set(&self, renderer: RendererId, handle: H) {
+        *self.0.borrow_mut() = Some((renderer, handle));
+    }
+
+    pub fn get_or_register(
+        &self,
+        renderer: &mut dyn RenderBackend,
+        register: impl FnOnce(&mut dyn RenderBackend) -> H,
+    ) -> H {
+        let id = renderer.id();
+        if let Some(handle) = self.get(id) {
+            return handle;
+        }
+        let handle = register(renderer);
+        self.set(id, handle.clone());
+        handle
+    }
+
+    pub fn clear(&self) {
+        self.0.take();
+    }
+}
 
 pub struct BitmapCacheEntry {
     /// The cache target clips commands that extend beyond its edges.
@@ -28,6 +85,7 @@ pub struct BitmapCacheEntry {
 }
 
 pub trait RenderBackend: Any {
+    fn id(&self) -> RendererId;
     fn viewport_dimensions(&self) -> ViewportDimensions;
     // Do not call this method directly - use `player.set_viewport_dimensions`,
     // which will ensure that the stage is properly updated as well.

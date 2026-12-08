@@ -2,6 +2,7 @@ use crate::avm1::{PropertyMap as Avm1PropertyMap, PropertyMap};
 use crate::avm2::object::{LoaderInfoObject, LoaderInfoObjectWeak};
 use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain, DomainPtr};
 use crate::backend::audio::SoundHandle;
+use crate::bitmap::bitmap_data::{BitmapData, BitmapDataWeak};
 use crate::character::Character;
 
 use crate::display_object::{Bitmap, GraphicDefinition, MorphShape, Text};
@@ -560,6 +561,9 @@ pub struct Library<'gc> {
     /// Decoded shape records take several times the size of their tags.
     #[collect(require_static)]
     decoded_shapes: ExpiringValues<swf::Shape>,
+
+    carried_bitmaps: FnvHashMap<usize, BitmapDataWeak<'gc>>,
+    carried_bitmaps_limit: usize,
 }
 
 impl<'gc> Library<'gc> {
@@ -577,6 +581,8 @@ impl<'gc> Library<'gc> {
             freed_sounds: Default::default(),
             cache_textures: Default::default(),
             decoded_shapes: Default::default(),
+            carried_bitmaps: Default::default(),
+            carried_bitmaps_limit: 64,
         }
     }
 
@@ -952,6 +958,35 @@ impl<'gc> Library<'gc> {
 
     pub fn decoded_shapes_mut(&mut self) -> &mut ExpiringValues<swf::Shape> {
         &mut self.decoded_shapes
+    }
+
+    pub fn carry_bitmap(&mut self, bitmap: BitmapData<'gc>) {
+        self.carried_bitmaps
+            .insert(bitmap.as_ptr() as usize, bitmap.downgrade());
+        if self.carried_bitmaps.len() > self.carried_bitmaps_limit {
+            self.carried_bitmaps
+                .retain(|_, bitmap| !bitmap.is_dropped());
+            self.carried_bitmaps_limit = (self.carried_bitmaps.len() * 2).max(64);
+        }
+    }
+
+    pub fn change_renderer(
+        &mut self,
+        mc: &Mutation<'gc>,
+        from: &mut dyn RenderBackend,
+        to: &mut dyn RenderBackend,
+    ) {
+        self.carried_bitmaps.retain(|_, bitmap| {
+            let Some(bitmap) = bitmap.upgrade(mc) else {
+                return false;
+            };
+            if !bitmap.disposed() {
+                bitmap.sync(from);
+                bitmap.bitmap_handle(mc, to);
+            }
+            true
+        });
+        self.cache_textures.clear();
     }
 
     pub fn end_frame(&mut self) {

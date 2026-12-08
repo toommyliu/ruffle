@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::backend::{
-    BitmapCacheEntry, RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
+    BitmapCacheEntry, RenderBackend, RendererId, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
 };
 use crate::bitmap::{
     Bitmap, BitmapHandle, BitmapHandleImpl, BitmapSize, BitmapSource, PixelRegion, RgbaBufRead,
@@ -31,12 +31,16 @@ impl BitmapSource for NullBitmapSource {
 }
 
 pub struct NullRenderer {
+    id: RendererId,
     dimensions: ViewportDimensions,
 }
 
 impl NullRenderer {
     pub fn new(dimensions: ViewportDimensions) -> Self {
-        Self { dimensions }
+        Self {
+            id: RendererId::next(),
+            dimensions,
+        }
     }
 }
 
@@ -49,6 +53,9 @@ struct NullShapeHandle;
 impl ShapeHandleImpl for NullShapeHandle {}
 
 impl RenderBackend for NullRenderer {
+    fn id(&self) -> RendererId {
+        self.id
+    }
     fn viewport_dimensions(&self) -> ViewportDimensions {
         self.dimensions
     }

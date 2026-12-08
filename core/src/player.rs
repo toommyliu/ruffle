@@ -2386,6 +2386,23 @@ impl Player {
         &mut *self.renderer
     }
 
+    pub fn replace_renderer(
+        &mut self,
+        mut renderer: Box<dyn RenderBackend>,
+    ) -> Box<dyn RenderBackend> {
+        renderer.set_viewport_dimensions(self.renderer.viewport_dimensions());
+        renderer.set_memory_pressure(self.memory_pressure);
+        let mut old = std::mem::replace(&mut self.renderer, renderer);
+        self.mutate_with_update_context(|context| {
+            context.renderer.set_quality(context.stage.quality());
+            context
+                .library
+                .change_renderer(context.gc(), &mut *old, context.renderer);
+        });
+        self.needs_render = true;
+        old
+    }
+
     pub fn storage(&self) -> &dyn StorageBackend {
         &*self.storage
     }

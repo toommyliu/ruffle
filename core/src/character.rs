@@ -1,5 +1,3 @@
-use std::cell::OnceCell;
-
 use crate::backend::audio::SoundHandle;
 use crate::binary_data::BinaryData;
 use crate::display_object::{
@@ -10,7 +8,7 @@ use crate::font::Font;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
-use ruffle_render::backend::RenderBackend;
+use ruffle_render::backend::{Registered, RenderBackend};
 use ruffle_render::bitmap::{Bitmap as RenderBitmap, BitmapHandle, BitmapSize};
 use ruffle_render::error::Error as RenderError;
 use swf::DefineBitsLossless;
@@ -58,7 +56,7 @@ pub struct BitmapCharacter<'gc> {
     compressed: CompressedBitmap,
     /// A lazily constructed GPU handle, used when performing fills with this bitmap
     #[collect(require_static)]
-    handle: OnceCell<BitmapHandle>,
+    handle: Registered<BitmapHandle>,
     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
     /// a `Bitmap` displayobject.
     avm2_class: Lock<BitmapClass<'gc>>,
@@ -68,7 +66,7 @@ impl<'gc> BitmapCharacter<'gc> {
     pub fn new(compressed: CompressedBitmap) -> Self {
         Self {
             compressed,
-            handle: OnceCell::default(),
+            handle: Registered::default(),
             avm2_class: Lock::new(BitmapClass::NoSubclass),
         }
     }
@@ -89,14 +87,13 @@ impl<'gc> BitmapCharacter<'gc> {
         &self,
         backend: &mut dyn RenderBackend,
     ) -> Result<BitmapHandle, RenderError> {
-        // FIXME - use `OnceCell::get_or_try_init` when stabilized.
-        if let Some(handle) = self.handle.get() {
-            return Ok(handle.clone());
+        if let Some(handle) = self.handle.get(backend.id()) {
+            return Ok(handle);
         }
         let decoded = self.compressed.decode()?;
         let new_handle = backend.register_bitmap(decoded)?;
         // FIXME - do we ever want to release this handle, to avoid taking up GPU memory?
-        self.handle.set(new_handle.clone()).unwrap();
+        self.handle.set(backend.id(), new_handle.clone());
         Ok(new_handle)
     }
 }

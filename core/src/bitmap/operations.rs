@@ -1279,6 +1279,7 @@ pub fn apply_filter<'gc>(
     }
 
     let source_handle = source.bitmap_handle(context.gc(), context.renderer);
+    context.library.carry_bitmap(target);
     let (target, _) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
     let dest = write.bitmap_handle(context.renderer);
@@ -1545,6 +1546,7 @@ pub fn draw<'gc>(
         commands
     };
 
+    context.library.carry_bitmap(target);
     let (target, include_dirty_area) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
     // If we have another dirty area to preserve, expand this to include it

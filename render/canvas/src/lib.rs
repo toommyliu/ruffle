@@ -31,6 +31,7 @@ use web_sys::{
 const GRADIENT_TRANSFORM_THRESHOLD: f32 = 0.0001;
 
 pub struct WebCanvasRenderBackend {
+    id: ruffle_render::backend::RendererId,
     canvas: HtmlCanvasElement,
     context: CanvasRenderingContext2d,
     color_matrix: Element,
@@ -306,6 +307,7 @@ impl WebCanvasRenderBackend {
         line_rect.close_path();
 
         let renderer = Self {
+            id: ruffle_render::backend::RendererId::next(),
             canvas: canvas.clone(),
             color_matrix,
             context,
@@ -481,6 +483,10 @@ impl WebCanvasRenderBackend {
 }
 
 impl RenderBackend for WebCanvasRenderBackend {
+    fn id(&self) -> ruffle_render::backend::RendererId {
+        self.id
+    }
+
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
         self.viewport_width = dimensions.width;
         self.viewport_height = dimensions.height;

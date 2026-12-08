@@ -1,14 +1,14 @@
 use super::BitmapFormat;
-use crate::backend::RenderBackend;
+use crate::backend::{Registered, RenderBackend};
 use crate::bitmap::{Bitmap, BitmapHandle, PixelRegion};
 use guillotiere::{Allocation, AtlasAllocator};
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 struct BitmapAtlasData {
     bitmap: Bitmap<'static>,
     allocator: AtlasAllocator,
-    handle: OnceCell<Option<BitmapHandle>>,
+    handle: Registered<Option<BitmapHandle>>,
 
     /// Bounding box of CPU-side changes made since `handle` was last synced to
     /// the renderer. `None` means there's nothing pending.
@@ -36,7 +36,7 @@ impl BitmapAtlas {
                 ],
             ),
             allocator: AtlasAllocator::new(to_size2(width, height)),
-            handle: OnceCell::new(),
+            handle: Registered::default(),
             dirty: None,
         })))
     }
@@ -69,22 +69,21 @@ impl BitmapAtlas {
     pub fn handle(&self, renderer: &mut dyn RenderBackend) -> Option<BitmapHandle> {
         let mut data = self.0.borrow_mut();
 
-        let handle = if let Some(handle) = data.handle.get() {
+        let id = renderer.id();
+        let handle = if let Some(handle) = data.handle.get(id) {
             handle
         } else {
             // First use: registering captures the bitmap's current state,
             // so there's nothing left to separately push as an update.
             data.dirty = None;
 
-            let bitmap = data.bitmap.reborrow();
-            data.handle.get_or_init(|| {
-                renderer
-                    .register_bitmap(bitmap)
-                    .inspect_err(|e| tracing::error!("Failed to register a bitmap atlas: {e}"))
-                    .ok()
-            })
-        }
-        .clone();
+            let handle = renderer
+                .register_bitmap(data.bitmap.reborrow())
+                .inspect_err(|e| tracing::error!("Failed to register a bitmap atlas: {e}"))
+                .ok();
+            data.handle.set(id, handle.clone());
+            handle
+        };
 
         if let Some(dirty) = data.dirty.take()
             && let Some(handle) = handle.as_ref()
@@ -239,6 +238,7 @@ mod test {
     /// be observed. Every other method is unreachable from these tests.
     #[derive(Default)]
     struct RecordingBackend {
+        id: std::cell::OnceCell<crate::backend::RendererId>,
         fail_register: bool,
 
         register_calls: RefCell<u32>,
@@ -249,6 +249,10 @@ mod test {
     }
 
     impl RenderBackend for RecordingBackend {
+        fn id(&self) -> crate::backend::RendererId {
+            *self.id.get_or_init(crate::backend::RendererId::next)
+        }
+
         fn viewport_dimensions(&self) -> ViewportDimensions {
             unimplemented!()
         }

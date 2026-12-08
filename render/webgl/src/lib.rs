@@ -116,6 +116,8 @@ impl Vertex {
 }
 
 pub struct WebGlRenderBackend {
+    id: ruffle_render::backend::RendererId,
+
     /// WebGL1 context
     gl: Gl,
 
@@ -290,6 +292,7 @@ impl WebGlRenderBackend {
         gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
 
         let mut renderer = Self {
+            id: ruffle_render::backend::RendererId::next(),
             gl,
             gl2,
             vao_ext,
@@ -1000,6 +1003,10 @@ fn same_blend_mode(first: Option<&RenderBlendMode>, second: &RenderBlendMode) ->
 }
 
 impl RenderBackend for WebGlRenderBackend {
+    fn id(&self) -> ruffle_render::backend::RendererId {
+        self.id
+    }
+
     fn render_offscreen(
         &mut self,
         _handle: BitmapHandle,

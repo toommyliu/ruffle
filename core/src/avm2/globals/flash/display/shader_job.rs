@@ -333,10 +333,9 @@ pub fn start<'gc>(
 
     match output {
         PixelBenderOutput::Bitmap(sync_handle) => {
-            let target_bitmap = target
-                .as_bitmap_data()
-                .unwrap()
-                .sync(activation.context.renderer);
+            let target_bitmap = target.as_bitmap_data().unwrap();
+            activation.context.library.carry_bitmap(target_bitmap);
+            let target_bitmap = target_bitmap.sync(activation.context.renderer);
             let mut target_bitmap_data = target_bitmap.borrow_mut(activation.gc());
             let width = target_bitmap_data.width();
             let height = target_bitmap_data.height();

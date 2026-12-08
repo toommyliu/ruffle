@@ -578,12 +578,7 @@ fn begin_bitmap_fill<'gc>(
     let fill_style = if let [Value::Object(bitmap_data), ..] = args {
         if let NativeObject::BitmapData(bitmap_data) = bitmap_data.native() {
             // Register the bitmap data with the drawing.
-            let handle = bitmap_data.bitmap_handle(activation.gc(), activation.context.renderer);
-            let bitmap = ruffle_render::bitmap::BitmapInfo {
-                handle,
-                width: bitmap_data.width(),
-                height: bitmap_data.height(),
-            };
+            let bitmap = bitmap_data.drawing_bitmap(activation.context);
             let id = movie_clip.drawing_mut().add_bitmap(bitmap);
 
             let mut matrix = avm1::globals::matrix::object_to_matrix_or_default(
