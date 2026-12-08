@@ -73,6 +73,7 @@ pub fn create_wgpu_instance(
 }
 
 pub struct WgpuRenderBackend<T: RenderTarget> {
+    textures: Textures,
     pub(crate) descriptors: Arc<Descriptors>,
     target: T,
     surface: Surface,
@@ -334,6 +335,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let mesh_buffers = MeshBuffers::new(&descriptors.limits);
 
         Ok(Self {
+            textures: Textures::default(),
             descriptors,
             target,
             surface,
@@ -1161,6 +1163,37 @@ fn filter_into_cache(
     }
 }
 
+#[derive(Default)]
+struct Textures {
+    made: Vec<std::sync::Weak<Texture>>,
+    limit: usize,
+}
+
+impl Textures {
+    fn handle(&mut self, texture: Texture) -> BitmapHandle {
+        if self.made.len() >= self.limit {
+            self.made.retain(|texture| texture.strong_count() > 0);
+            self.limit = (self.made.len() * 2).max(256);
+        }
+        let texture = Arc::new(texture);
+        self.made.push(Arc::downgrade(&texture));
+        BitmapHandle(texture)
+    }
+}
+
+impl<T: RenderTarget> Drop for WgpuRenderBackend<T> {
+    fn drop(&mut self) {
+        for texture in self
+            .textures
+            .made
+            .drain(..)
+            .filter_map(|texture| texture.upgrade())
+        {
+            texture.texture.destroy();
+        }
+    }
+}
+
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
         self.previous_frame = None;
@@ -1357,7 +1390,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         );
 
         let bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
-        let handle = BitmapHandle(Arc::new(Texture {
+        let handle = self.textures.handle(Texture {
             texture,
             view: Default::default(),
             repeating_linear: Default::default(),
@@ -1370,7 +1403,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 &crate::stats::LIVE_BITMAP_BYTES,
                 bytes,
             ),
-        }));
+        });
 
         Ok(handle)
     }
@@ -1675,7 +1708,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                             | wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::COPY_SRC,
                     });
-                BitmapHandle(Arc::new(Texture {
+                self.textures.handle(Texture {
                     texture,
                     view: Default::default(),
                     repeating_linear: Default::default(),
@@ -1684,7 +1717,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     clamped_nearest: Default::default(),
                     copy_count: Cell::new(0),
                     _live: crate::stats::Live::new(&crate::stats::LIVE_BITMAP_TEXTURES),
-                }))
+                })
             }
         };
 
@@ -1841,7 +1874,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     | wgpu::TextureUsages::COPY_SRC,
             });
         let bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
-        Ok(BitmapHandle(Arc::new(Texture {
+        Ok(self.textures.handle(Texture {
             texture,
             view: Default::default(),
             repeating_linear: Default::default(),
@@ -1854,7 +1887,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 &crate::stats::LIVE_EMPTY_TEXTURE_BYTES,
                 bytes,
             ),
-        })))
+        }))
     }
 
     fn resolve_sync_handle(

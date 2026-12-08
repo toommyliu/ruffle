@@ -187,6 +187,19 @@ impl BufferArena {
     }
 }
 
+impl Drop for BufferArena {
+    fn drop(&mut self) {
+        let state = self.state.lock().expect("Arena lock shouldn't be poisoned");
+        for chunk in state.chunks.iter().flatten() {
+            crate::stats::add(
+                &crate::stats::MESH_BUFFER_BYTES,
+                -(chunk.buffer.size() as i64),
+            );
+            chunk.buffer.destroy();
+        }
+    }
+}
+
 impl ArenaState {
     fn release(&mut self, ready: impl Fn(u64) -> bool) {
         let (released, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_frees)
