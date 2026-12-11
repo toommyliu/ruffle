@@ -329,13 +329,18 @@ pub struct FrameUploads {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct FilterGroupKey {
-    layout: wgpu::BindGroupLayout,
-    source: wgpu::TextureView,
-    sampler: wgpu::Sampler,
-    uniforms: wgpu::Buffer,
-    uniform_size: u64,
-    blurred: Option<wgpu::TextureView>,
+enum FilterGroupKey {
+    Textures {
+        layout: wgpu::BindGroupLayout,
+        source: wgpu::TextureView,
+        sampler: wgpu::Sampler,
+        blurred: Option<wgpu::TextureView>,
+    },
+    Uniforms {
+        layout: wgpu::BindGroupLayout,
+        buffer: wgpu::Buffer,
+        size: u64,
+    },
 }
 
 impl FrameUploads {
@@ -425,39 +430,22 @@ impl FrameUploads {
         }
     }
 
-    /// Binds the uniforms at offset 0; a dynamic offset selects them.
-    #[expect(clippy::too_many_arguments)]
-    pub fn filter_group(
+    pub fn filter_textures(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         source: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
-        uniforms: &wgpu::Buffer,
-        uniform_size: u64,
         blurred: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
-        let key = FilterGroupKey {
+        let key = FilterGroupKey::Textures {
             layout: layout.clone(),
             source: source.clone(),
             sampler: sampler.clone(),
-            uniforms: uniforms.clone(),
-            uniform_size,
             blurred: blurred.cloned(),
         };
-        if let Some(group) = self.filter_groups.get(&key) {
-            return group.clone();
-        }
-        if self.filter_groups.len() >= MAX_FILTER_GROUPS {
-            self.end_frame();
-        }
-        let group = self.last_filter_groups.remove(&key).unwrap_or_else(|| {
-            let uniforms = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: uniforms,
-                offset: 0,
-                size: wgpu::BufferSize::new(uniform_size),
-            });
-            let mut entries = vec![
+        self.filter_group(key, || {
+            let entries = [
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(source),
@@ -468,21 +456,57 @@ impl FrameUploads {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: uniforms,
+                    resource: wgpu::BindingResource::TextureView(blurred.unwrap_or(source)),
                 },
             ];
-            if let Some(blurred) = blurred {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(blurred),
-                });
-            }
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: create_debug_label!("Filter group").as_deref(),
+                label: create_debug_label!("Filter textures").as_deref(),
                 layout,
-                entries: &entries,
+                entries: &entries[..if blurred.is_some() { 3 } else { 2 }],
             })
-        });
+        })
+    }
+
+    pub fn filter_uniforms(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        buffer: &wgpu::Buffer,
+        size: u64,
+    ) -> wgpu::BindGroup {
+        let key = FilterGroupKey::Uniforms {
+            layout: layout.clone(),
+            buffer: buffer.clone(),
+            size,
+        };
+        self.filter_group(key, || {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: create_debug_label!("Filter uniforms").as_deref(),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(size),
+                    }),
+                }],
+            })
+        })
+    }
+
+    fn filter_group(
+        &mut self,
+        key: FilterGroupKey,
+        create: impl FnOnce() -> wgpu::BindGroup,
+    ) -> wgpu::BindGroup {
+        if let Some(group) = self.filter_groups.get(&key) {
+            return group.clone();
+        }
+        if self.filter_groups.len() >= MAX_FILTER_GROUPS {
+            self.end_frame();
+        }
+        let group = self.last_filter_groups.remove(&key).unwrap_or_else(create);
         self.filter_groups.insert(key, group.clone());
         group
     }

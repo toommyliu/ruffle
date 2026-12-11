@@ -195,6 +195,84 @@ impl<'a> FilterSource<'a> {
     }
 }
 
+fn texture_layout(device: &wgpu::Device, blurred: bool) -> wgpu::BindGroupLayout {
+    let texture = wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            multisampled: false,
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    };
+    let entries = [
+        texture,
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            ..texture
+        },
+    ];
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        entries: &entries[..if blurred { 3 } else { 2 }],
+        label: create_debug_label!("Filter textures").as_deref(),
+    })
+}
+
+struct FilterLayout {
+    uniforms: wgpu::BindGroupLayout,
+    pipeline: wgpu::PipelineLayout,
+    size: u64,
+}
+
+impl FilterLayout {
+    fn new<T: Pod>(
+        device: &wgpu::Device,
+        textures: &wgpu::BindGroupLayout,
+        visibility: wgpu::ShaderStages,
+    ) -> Self {
+        let size = size_of::<T>() as u64;
+        let uniforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(size),
+                },
+                count: None,
+            }],
+            label: create_debug_label!("Filter uniforms").as_deref(),
+        });
+        let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(textures), Some(&uniforms)],
+            immediate_size: 0,
+        });
+        Self {
+            uniforms,
+            pipeline,
+            size,
+        }
+    }
+
+    fn bind(
+        &self,
+        uploads: &mut FrameUploads,
+        device: &wgpu::Device,
+        buffer: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        uploads.filter_uniforms(device, &self.uniforms, buffer, self.size)
+    }
+}
+
 pub struct Filters {
     pub blur: BlurFilter,
     pub color_matrix: ColorMatrixFilter,
