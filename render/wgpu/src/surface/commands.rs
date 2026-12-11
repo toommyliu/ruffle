@@ -554,6 +554,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     scissor: Option<PixelRegion>,
     needs_stencil: bool,
     mask_state: MaskState,
+    stream_draws: bool,
     batch: DrawBatch,
     masked: Option<MaskedBlock>,
     /// One entry for each of the list's blend layers, in order: where its content
@@ -581,7 +582,6 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         let emulate_lines = descriptors.backend == Backend::Dx12;
 
         let lists = chunk_buffers.take_lists();
-        let batch = chunk_buffers.take_batch();
         Self {
             descriptors,
             quality,
@@ -600,21 +600,25 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             scissor: None,
             needs_stencil: false,
             mask_state: MaskState::empty(),
-            batch,
+            stream_draws: descriptors.fetch_blend.is_some() && !crate::stats::sequential_draws(),
+            batch: DrawBatch::default(),
             masked: None,
             atlas_layers: VecDeque::new(),
         }
     }
 
-    /// Replaces every blend with a RenderBitmap, with the subcommands rendered out to a temporary texture
-    /// Every complex blend will be its own item, but every other draw will be chunked together
     fn chunk_blends(&mut self, mut commands: CommandList) -> ChunkLists {
         self.draw_layer_atlas(&mut commands);
+        if !self.stream_draws {
+            self.batch = self.chunk_buffers.take_batch();
+        }
         commands.execute(self);
-        self.finish_masked_block();
-        self.flush_batch();
+        if !self.stream_draws {
+            self.finish_masked_block();
+            self.flush_batch();
+            self.chunk_buffers.return_batch(mem::take(&mut self.batch));
+        }
         self.flush_current();
-        self.chunk_buffers.return_batch(mem::take(&mut self.batch));
         mem::take(&mut self.lists)
     }
 
@@ -745,7 +749,14 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         }
     }
 
-    fn record_mask(&mut self, command: DrawCommand) {
+    fn record_mask(&mut self) {
+        let command = DrawCommand::SetMask(self.mask_state);
+        if self.stream_draws {
+            self.needs_stencil = true;
+            self.set_scissor(None);
+            self.push_command(command);
+            return;
+        }
         self.masked
             .get_or_insert_with(|| self.batch.masked_block())
             .items
@@ -909,7 +920,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     fn add_to_current(
         &mut self,
         transform: Transform,
-        footprint: Footprint,
+        footprint: impl FnOnce(&Self, &Matrix) -> Footprint,
         geometry: PendingGeometry,
     ) {
         let draw = PendingDraw {
@@ -917,6 +928,11 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             geometry,
             scissor: None,
         };
+        if self.stream_draws {
+            self.push_pending(draw);
+            return;
+        }
+        let footprint = footprint(self, &draw.transform.matrix);
         if let Some(block) = &mut self.masked {
             block.regions.push(footprint.region);
             block.items.push(MaskedItem::Draw(draw));
@@ -967,10 +983,6 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             ])
         };
 
-        let footprint = Footprint {
-            reads_below: self.reads_below(blend),
-            ..self.quad_footprint(&matrix)
-        };
         let binds = as_texture(&bitmap)
             .bind_group(
                 false,
@@ -987,7 +999,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 matrix,
                 ..transform
             },
-            footprint,
+            |this, matrix| Footprint {
+                reads_below: this.reads_below(blend),
+                ..this.quad_footprint(matrix)
+            },
             PendingGeometry::Quad {
                 vertices,
                 material: DrawMaterial::Texture {
@@ -1013,13 +1028,13 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         {
             return;
         }
-        let footprint = Footprint {
-            region: self.footprint(&transform.matrix, mesh.bounds),
-            reads_below: self.reads_below(blend),
-        };
+        let bounds = mesh.bounds;
         self.add_to_current(
             transform,
-            footprint,
+            |this, matrix| Footprint {
+                region: this.footprint(matrix, bounds),
+                reads_below: this.reads_below(blend),
+            },
             PendingGeometry::Shape {
                 shape,
                 blend,
@@ -1128,6 +1143,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         let mut candidates = Vec::new();
         for command in &mut commands.commands {
             if let Command::Blend(content, blend_mode) = command {
+                if DirectBlend::for_layer(blend_mode, false).is_none() {
+                    self.stream_draws = false;
+                }
                 if let Some((rect, footprint, blend)) = self.atlas_candidate(content, blend_mode) {
                     candidates.push(AtlasCandidate {
                         index: self.atlas_layers.len(),
@@ -1290,7 +1308,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 color_transform: ColorTransform::default(),
                 ..Default::default()
             },
-            Footprint {
+            |_, _| Footprint {
                 region: footprint,
                 reads_below,
             },
@@ -1470,7 +1488,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 };
                 self.add_to_current(
                     transform,
-                    footprint,
+                    |_, _| footprint,
                     PendingGeometry::Quad {
                         vertices: DrawVertices::PosUvQuad,
                         material: DrawMaterial::Texture {
@@ -1555,7 +1573,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 texture.texture.height() as f32,
             );
         }
-        let footprint = self.quad_footprint(&matrix);
+
         let binds = as_texture(&bitmap)
             .bind_group(
                 false,
@@ -1572,7 +1590,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 matrix,
                 ..transform
             },
-            footprint,
+            Self::quad_footprint,
             PendingGeometry::Quad {
                 vertices: DrawVertices::PosUvQuad,
                 material: DrawMaterial::Texture {
@@ -1590,14 +1608,13 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn draw_rect(&mut self, color: Color, matrix: Matrix) {
-        let footprint = self.quad_footprint(&matrix);
         self.add_to_current(
             Transform {
                 matrix,
                 color_transform: ColorTransform::multiply_from(color),
                 ..Default::default()
             },
-            footprint,
+            Self::quad_footprint,
             PendingGeometry::Quad {
                 vertices: DrawVertices::PosColorQuad,
                 material: DrawMaterial::Color(DirectBlend::NORMAL),
@@ -1613,14 +1630,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         } else {
             matrix.tx += Twips::HALF_PX;
             matrix.ty += Twips::HALF_PX;
-            let footprint = self.quad_footprint(&matrix);
+
             self.add_to_current(
                 Transform {
                     matrix,
                     color_transform: ColorTransform::multiply_from(color),
                     ..Default::default()
                 },
-                footprint,
+                Self::quad_footprint,
                 PendingGeometry::Quad {
                     vertices: DrawVertices::Line,
                     material: DrawMaterial::Line,
@@ -1637,14 +1654,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         } else {
             matrix.tx += Twips::HALF_PX;
             matrix.ty += Twips::HALF_PX;
-            let footprint = self.quad_footprint(&matrix);
+
             self.add_to_current(
                 Transform {
                     matrix,
                     color_transform: ColorTransform::multiply_from(color),
                     ..Default::default()
                 },
-                footprint,
+                Self::quad_footprint,
                 PendingGeometry::Quad {
                     vertices: DrawVertices::RectLine,
                     material: DrawMaterial::Line,
@@ -1655,25 +1672,22 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
 
     fn push_mask(&mut self) {
         self.mask_state.push_mask();
-        self.masked
-            .get_or_insert_with(|| self.batch.masked_block())
-            .items
-            .push(MaskedItem::Mask(DrawCommand::SetMask(self.mask_state)));
+        self.record_mask();
     }
 
     fn activate_mask(&mut self) {
         self.mask_state.activate_mask();
-        self.record_mask(DrawCommand::SetMask(self.mask_state));
+        self.record_mask();
     }
 
     fn deactivate_mask(&mut self) {
         self.mask_state.deactivate_mask();
-        self.record_mask(DrawCommand::SetMask(self.mask_state));
+        self.record_mask();
     }
 
     fn pop_mask(&mut self) {
         self.mask_state.pop_mask();
-        self.record_mask(DrawCommand::SetMask(self.mask_state));
+        self.record_mask();
         if self.mask_state.count == 0 {
             self.finish_masked_block();
         }
@@ -1741,14 +1755,13 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 label: None,
             });
 
-        let footprint = self.quad_footprint(&matrix);
         self.add_to_current(
             Transform {
                 matrix,
                 color_transform: Default::default(),
                 ..Default::default()
             },
-            footprint,
+            Self::quad_footprint,
             PendingGeometry::Quad {
                 vertices: DrawVertices::PosQuad,
                 material: DrawMaterial::AlphaMask {
