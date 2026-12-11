@@ -2,9 +2,12 @@ use crate::sandbox::SandboxType;
 
 use gc_arena::Collect;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, Weak};
+use swf::avm2::types::AbcFile;
+use swf::error::AbcParseError;
 use swf::{Fixed8, HeaderExt, Rectangle, Twips};
 use url::Url;
 
@@ -19,18 +22,18 @@ enum MovieData {
 struct SharedFile {
     digest: [u8; 32],
     swf: swf::SwfBuf,
+    abc: Mutex<HashMap<(usize, usize), Weak<AbcFile>>>,
 }
 
 impl MovieData {
     fn decode(
         input: &[u8],
         url: &str,
-        from_bytes: bool,
+        share: bool,
     ) -> Result<(HeaderExt, Self), swf::error::Error> {
-        const MIN_FILE_SIZE: usize = 2 * 1024 * 1024;
         static FILES: [Mutex<Weak<SharedFile>>; 64] = [const { Mutex::new(Weak::new()) }; 64];
 
-        if from_bytes || input.len() < MIN_FILE_SIZE {
+        if !share {
             let swf = swf::read::decompress_swf(input)?;
             return Ok((swf.header, Self::Owned(swf.data)));
         }
@@ -54,6 +57,7 @@ impl MovieData {
         let file = Arc::new(SharedFile {
             digest,
             swf: swf::read::decompress_swf(input)?,
+            abc: Mutex::default(),
         });
         *slot = Arc::downgrade(&file);
         Ok((file.swf.header.clone(), Self::Shared(file)))
@@ -229,9 +233,25 @@ impl SwfMovie {
         loader_url: Option<String>,
         load_bytes_info: Option<LoadBytesInfo>,
     ) -> Result<Self, swf::error::Error> {
+        const MIN_FILE_SIZE: usize = 2 * 1024 * 1024;
+        let share = load_bytes_info.is_none() && swf_data.len() >= MIN_FILE_SIZE;
+        Self::decode(swf_data, url, loader_url, load_bytes_info, share)
+    }
+
+    pub fn from_builtin(data: &'static [u8]) -> Result<Self, swf::error::Error> {
+        Self::decode(data, "file:///".into(), None, None, true)
+    }
+
+    fn decode(
+        swf_data: &[u8],
+        url: String,
+        loader_url: Option<String>,
+        load_bytes_info: Option<LoadBytesInfo>,
+        share: bool,
+    ) -> Result<Self, swf::error::Error> {
         let compressed_len = swf_data.len();
         let is_from_bytes = load_bytes_info.is_some();
-        let (header, data) = MovieData::decode(swf_data, &url, is_from_bytes)?;
+        let (header, data) = MovieData::decode(swf_data, &url, share)?;
         let encoding = swf::SwfStr::encoding_for_version(header.version());
 
         // The loader SWF has full control over the tags of a SWF loaded using
@@ -317,6 +337,27 @@ impl SwfMovie {
 
     pub fn data(&self) -> &[u8] {
         self.data.as_slice()
+    }
+
+    pub fn read_abc(&self, data: &[u8]) -> Result<Arc<AbcFile>, AbcParseError> {
+        let parse = || swf::avm2::read::Reader::new(data).read().map(Arc::new);
+        let MovieData::Shared(file) = &self.data else {
+            return parse();
+        };
+        let bytes = file.swf.data.as_ptr_range();
+        let tag = data.as_ptr_range();
+        if !bytes.contains(&tag.start) || tag.end > bytes.end {
+            return parse();
+        }
+
+        let key = (tag.start as usize - bytes.start as usize, data.len());
+        let mut tags = file.abc.lock().unwrap();
+        if let Some(abc) = tags.get(&key).and_then(Weak::upgrade) {
+            return Ok(abc);
+        }
+        let abc = parse()?;
+        tags.insert(key, Arc::downgrade(&abc));
+        Ok(abc)
     }
 
     /// Returns the suggested string encoding for the given SWF version.

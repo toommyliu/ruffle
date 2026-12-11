@@ -32,7 +32,6 @@ use ruffle_wstr::WStr;
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use swf::DoAbc2Flag;
-use swf::avm2::read::Reader;
 use swf::error::AbcParseError;
 
 #[macro_export]
@@ -589,8 +588,7 @@ impl<'gc> Avm2<'gc> {
         domain: Domain<'gc>,
         movie: Arc<SwfMovie>,
     ) -> Result<Option<Script<'gc>>, Error<'gc>> {
-        let mut reader = Reader::new(data);
-        let abc = match reader.read() {
+        let abc = match movie.read_abc(data) {
             Ok(abc) => abc,
             Err(AbcParseError::MethodInfoOutOfBounds {
                 method_count,
@@ -634,8 +632,7 @@ impl<'gc> Avm2<'gc> {
         domain: Domain<'gc>,
         movie: Arc<SwfMovie>,
     ) {
-        let mut reader = Reader::new(data);
-        let abc = match reader.read() {
+        let abc = match movie.read_abc(data) {
             Ok(abc) => abc,
             Err(_) => panic!("Builtin ABC should be valid"),
         };
