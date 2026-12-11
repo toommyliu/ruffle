@@ -13,7 +13,7 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::{Registered, ShapeHandle};
 use ruffle_render::commands::CommandHandler;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 use std::sync::Arc;
 use swf::{Fixed8, Fixed16};
 
@@ -154,18 +154,20 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
         if (!options.contains(HitTestOptions::SKIP_INVISIBLE) || self.visible())
             && self.world_bounds(BoundsMode::Engine).contains(point)
         {
-            if let Some(frame) = self.0.shared.get().frames.borrow().get(&self.ratio()) {
-                let Some(local_matrix) = self.global_to_local_matrix() else {
-                    return false;
-                };
-                return ruffle_render::shape_utils::shape_hit_test(
-                    &frame.shape,
-                    local_matrix * point,
-                    &local_matrix,
-                );
-            } else {
+            let shared = self.0.shared.get();
+            let ratio = self.ratio();
+            if !shared.frames.borrow().contains_key(&ratio) {
                 tracing::warn!("Missing ratio for morph shape");
+                return false;
             }
+            let Some(local_matrix) = self.global_to_local_matrix() else {
+                return false;
+            };
+            return ruffle_render::shape_utils::shape_hit_test(
+                &shared.shape(ratio),
+                local_matrix * point,
+                &local_matrix,
+            );
         }
 
         false
@@ -191,7 +193,6 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
 /// A precalculated intermediate frame for a morph shape.
 struct Frame {
     shape_handle: Registered<ShapeHandle>,
-    shape: swf::Shape,
     bounds: Rectangle<Twips>,
 }
 
@@ -203,6 +204,7 @@ pub struct MorphShapeShared {
     start: swf::MorphShape,
     end: swf::MorphShape,
     frames: RefCell<fnv::FnvHashMap<u16, Frame>>,
+    last_shape: RefCell<Option<(u16, swf::Shape)>>,
     movie: Arc<SwfMovie>,
 }
 
@@ -212,24 +214,34 @@ impl MorphShapeShared {
             id: swf_tag.id,
             start: swf_tag.start.clone(),
             end: swf_tag.end.clone(),
-            frames: RefCell::new(fnv::FnvHashMap::default()),
+            frames: RefCell::default(),
+            last_shape: RefCell::default(),
             movie,
         }
     }
 
-    /// Retrieves the `Frame` for the given ratio.
-    /// Lazily initializes the frame if it does not yet exist.
+    fn shape(&self, ratio: u16) -> Ref<'_, swf::Shape> {
+        if self
+            .last_shape
+            .borrow()
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != ratio)
+        {
+            self.last_shape
+                .replace(Some((ratio, self.interpolate(ratio))));
+        }
+        Ref::map(self.last_shape.borrow(), |last| &last.as_ref().unwrap().1)
+    }
+
     fn get_frame(&self, ratio: u16) -> RefMut<'_, Frame> {
-        let frames = self.frames.borrow_mut();
-        RefMut::map(frames, |frames| {
-            frames
-                .entry(ratio)
-                .or_insert_with(|| self.build_morph_frame(ratio))
+        RefMut::map(self.frames.borrow_mut(), |frames| {
+            frames.entry(ratio).or_insert_with(|| Frame {
+                shape_handle: Registered::default(),
+                bounds: self.shape(ratio).shape_bounds,
+            })
         })
     }
 
-    /// Retrieves the `ShapeHandle` for the given ratio.
-    /// Lazily initializes and tessellates the shape if it does not yet exist.
     fn get_shape<'gc>(&self, context: &mut RenderContext<'_, 'gc>, ratio: u16) -> ShapeHandle {
         let frame = self.get_frame(ratio);
         frame
@@ -239,14 +251,15 @@ impl MorphShapeShared {
                     .library
                     .library_for_movie(self.movie.clone())
                     .unwrap();
-                renderer.register_shape((&frame.shape).into(), &MovieLibrarySource { library })
+                renderer.register_shape(
+                    (&*self.shape(ratio)).into(),
+                    &MovieLibrarySource { library },
+                )
             })
     }
 
-    fn build_morph_frame(&self, ratio: u16) -> Frame {
-        // Interpolate MorphShapes into a Shape.
+    fn interpolate(&self, ratio: u16) -> swf::Shape {
         use swf::{FillStyle, LineStyle, ShapeRecord, ShapeStyles};
-        // Start shape is ratio 65535, end shape is ratio 0.
         let b = f32::from(ratio) / 65535.0;
         let a = 1.0 - b;
         let fill_styles: Vec<FillStyle> = self
@@ -358,7 +371,7 @@ impl MorphShapeShared {
         };
 
         let bounds = ruffle_render::shape_utils::calculate_shape_bounds(&shape);
-        let shape = swf::Shape {
+        swf::Shape {
             version: 4,
             id: 0,
             shape_bounds: bounds,
@@ -366,12 +379,6 @@ impl MorphShapeShared {
             flags: swf::ShapeFlag::HAS_SCALING_STROKES,
             styles,
             shape,
-        };
-
-        Frame {
-            shape_handle: Registered::default(),
-            shape,
-            bounds,
         }
     }
 
