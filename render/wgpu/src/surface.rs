@@ -64,39 +64,72 @@ impl Surface {
 
     #[expect(clippy::too_many_arguments)]
     #[instrument(level = "debug", skip_all)]
-    pub fn draw_commands_and_copy_to<'encoder, 'global: 'encoder>(
+    pub fn draw_stage<'encoder, 'global: 'encoder>(
         &self,
         frame_view: &wgpu::TextureView,
-        render_target_mode: RenderTargetMode,
+        clear: wgpu::Color,
         descriptors: &'global Descriptors,
         uploads: &'global mut FrameUploads,
         chunk_buffers: &'global mut ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'global Vec<Mesh>,
         commands: CommandList,
-        layer: LayerRef<'encoder>,
         texture_pool: &'global mut TexturePool,
     ) {
-        let target = self.draw_commands(
-            render_target_mode,
-            descriptors,
-            meshes,
+        let lists = chunk_blends(
             commands,
+            descriptors,
             uploads,
             chunk_buffers,
             draw_encoder,
-            layer,
+            meshes,
+            self.quality,
+            self.size.width,
+            self.size.height,
+            LayerRef::None,
             texture_pool,
         );
-
-        run_copy_pipeline(
+        // The drawable can be attachment-only. A later pass might have to sample the resolve.
+        let frame = frame_view.texture();
+        let direct = matches!(lists.chunks.as_slice(), [Chunk::Draw { .. }])
+            && frame.size() == self.size
+            && frame.sample_count() == 1
+            && crate::utils::remove_srgb(frame.format()) == self.format;
+        let mode = if direct {
+            RenderTargetMode::ExistingWithColor(frame.clone(), frame_view.clone(), clear)
+        } else {
+            RenderTargetMode::FreshWithColor(clear)
+        };
+        let target = CommandTarget::new(
             descriptors,
+            texture_pool,
+            self.size,
             self.format,
-            frame_view,
-            target.color_view(),
-            1,
+            self.sample_count,
+            mode,
             draw_encoder,
         );
+        let target = self.draw_chunks(
+            target,
+            lists,
+            clear.a >= 1.0,
+            descriptors,
+            uploads,
+            chunk_buffers,
+            draw_encoder,
+            LayerRef::None,
+            texture_pool,
+        );
+        if !direct {
+            run_copy_pipeline(
+                descriptors,
+                self.format,
+                frame_view,
+                target.color_view(),
+                1,
+                draw_encoder,
+            );
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -114,7 +147,7 @@ impl Surface {
         texture_pool: &'encoder mut TexturePool,
     ) -> CommandTarget {
         // Every draw and blend but Alpha, Erase and shaders keeps an opaque pixel opaque.
-        let mut opaque = render_target_mode
+        let opaque = render_target_mode
             .color()
             .is_some_and(|color| color.a >= 1.0);
         let target = CommandTarget::new(
@@ -127,8 +160,7 @@ impl Surface {
             draw_encoder,
         );
 
-        let mut mask_state = MaskState::empty();
-        let mut lists = chunk_blends(
+        let lists = chunk_blends(
             commands,
             descriptors,
             uploads,
@@ -145,6 +177,33 @@ impl Surface {
             texture_pool,
         );
 
+        self.draw_chunks(
+            target,
+            lists,
+            opaque,
+            descriptors,
+            uploads,
+            chunk_buffers,
+            draw_encoder,
+            nearest_layer,
+            texture_pool,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn draw_chunks(
+        &self,
+        target: CommandTarget,
+        mut lists: ChunkLists,
+        mut opaque: bool,
+        descriptors: &Descriptors,
+        uploads: &mut FrameUploads,
+        chunk_buffers: &mut ChunkBuffers,
+        draw_encoder: &mut Scope<'_, wgpu::CommandEncoder>,
+        nearest_layer: LayerRef<'_>,
+        texture_pool: &mut TexturePool,
+    ) -> CommandTarget {
+        let mut mask_state = MaskState::empty();
         for chunk in lists.chunks.drain(..) {
             match chunk {
                 Chunk::Draw {

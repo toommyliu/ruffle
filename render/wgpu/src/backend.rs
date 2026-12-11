@@ -392,14 +392,14 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.draw_cache_entries(cache_entries);
 
         if let Some(frame_output) = &frame_output {
-            self.surface.draw_commands_and_copy_to(
+            self.surface.draw_stage(
                 frame_output.view(),
-                RenderTargetMode::FreshWithColor(wgpu::Color {
+                wgpu::Color {
                     r: f64::from(clear.r) / 255.0,
                     g: f64::from(clear.g) / 255.0,
                     b: f64::from(clear.b) / 255.0,
                     a: f64::from(clear.a) / 255.0,
-                }),
+                },
                 &self.descriptors,
                 &mut self.active_frame.uploads,
                 &mut self.chunk_buffers,
@@ -408,7 +408,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     .scope("Frame commands", &mut self.active_frame.command_encoder),
                 &self.meshes,
                 commands,
-                LayerRef::None,
                 &mut self.texture_pool,
             );
         }
@@ -1507,19 +1506,27 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             texture.texture.height(),
             wgpu::TextureFormat::Rgba8Unorm,
         );
-        surface.draw_commands_and_copy_to(
-            frame_output.view(),
+        let drawn = surface.draw_commands(
             RenderTargetMode::FreshWithTexture(target.get_texture()),
             &self.descriptors,
+            &self.meshes,
+            commands,
             &mut self.active_frame.uploads,
             &mut self.chunk_buffers,
             &mut self
                 .profiler
                 .scope("Offscreen commands", &mut self.active_frame.command_encoder),
-            &self.meshes,
-            commands,
             LayerRef::Current,
             &mut self.offscreen_texture_pool,
+        );
+        // BitmapData.draw can read the bitmap it is writing.
+        run_copy_pipeline(
+            &self.descriptors,
+            target.format,
+            frame_output.view(),
+            drawn.color_view(),
+            1,
+            &mut self.active_frame.command_encoder,
         );
 
         self.active_frame.maybe_flush(&self.descriptors);
