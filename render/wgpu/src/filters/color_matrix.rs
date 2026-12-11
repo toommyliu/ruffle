@@ -1,4 +1,3 @@
-use crate::backend::RenderTargetMode;
 use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::filters::{FilterSource, VERTEX_BUFFERS_DESCRIPTION_FILTERS};
@@ -103,6 +102,7 @@ impl ColorMatrixFilter {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         descriptors: &Descriptors,
@@ -111,24 +111,12 @@ impl ColorMatrixFilter {
         uploads: &mut FrameUploads,
         source: &FilterSource,
         filter: &ColorMatrixFilterArgs,
+        destination: Option<&crate::Texture>,
     ) -> CommandTarget {
         let sample_count = source.texture.sample_count();
-        let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
 
-        let target = CommandTarget::new(
-            descriptors,
-            texture_pool,
-            wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
-                depth_or_array_layers: 1,
-            },
-            format,
-            sample_count,
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            draw_encoder,
-        );
+        let target = source.output_target(descriptors, texture_pool, draw_encoder, destination);
         let uniform = uploads.uniform(descriptors, bytemuck::cast_slice(&filter.matrix));
         let vertices = uploads.vertices(
             &descriptors.device,

@@ -22,6 +22,7 @@ impl DropShadowFilter {
         filter: &DropShadowFilterArgs,
         blur_filter: &BlurFilter,
         glow_filter: &GlowFilter,
+        destination: Option<&crate::Texture>,
     ) -> CommandTarget {
         let distance = filter.distance.to_f32();
         let angle = filter.angle.to_f32();
@@ -36,6 +37,7 @@ impl DropShadowFilter {
             &filter.inner_glow_filter(),
             blur_filter,
             (-x, -y),
+            destination,
         )
     }
 }

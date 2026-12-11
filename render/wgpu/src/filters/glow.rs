@@ -1,5 +1,4 @@
 use super::FilterLayout;
-use crate::backend::RenderTargetMode;
 use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::filters::blur::BlurFilter;
@@ -111,9 +110,9 @@ impl GlowFilter {
         filter: &GlowFilterArgs,
         blur_filter: &BlurFilter,
         blur_offset: (f32, f32),
+        destination: Option<&crate::Texture>,
     ) -> CommandTarget {
         let sample_count = source.texture.sample_count();
-        let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
         let blurred = blur_filter.apply(
             descriptors,
@@ -132,18 +131,11 @@ impl GlowFilter {
             None => *source,
         };
 
-        let target = CommandTarget::new(
+        let target = source.output_target(
             descriptors,
             texture_pool,
-            wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
-                depth_or_array_layers: 1,
-            },
-            format,
-            sample_count,
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             draw_encoder,
+            destination.filter(|dst| dst.texture != *blurred_source.texture),
         );
         let uniform = uploads.uniform(
             descriptors,

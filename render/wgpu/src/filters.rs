@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
 use crate::Texture;
+use crate::backend::RenderTargetMode;
 use crate::buffer_pool::{FrameUploads, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::filters::bevel::BevelFilter;
@@ -45,6 +46,39 @@ impl<'a> FilterSource<'a> {
             size: (texture.width(), texture.height()),
             clamp_to_rect: false,
         }
+    }
+
+    fn output_target(
+        &self,
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: Option<&Texture>,
+    ) -> CommandTarget {
+        let size = wgpu::Extent3d {
+            width: self.size.0,
+            height: self.size.1,
+            depth_or_array_layers: 1,
+        };
+        let format = self.texture.format();
+        let samples = self.texture.sample_count();
+        let mode = match destination {
+            Some(dst)
+                if dst.texture != *self.texture
+                    && dst.texture.size() == size
+                    && dst.texture.format() == format
+                    && dst.texture.sample_count() == 1
+                    && samples == 1 =>
+            {
+                RenderTargetMode::ExistingWithColor(
+                    dst.texture.clone(),
+                    dst.view().clone(),
+                    wgpu::Color::TRANSPARENT,
+                )
+            }
+            _ => RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+        };
+        CommandTarget::new(descriptors, pool, size, format, samples, mode, encoder)
     }
 
     /// The texture coordinates of the outermost texel centers filters may read.
@@ -317,6 +351,7 @@ impl Filters {
                 uploads,
                 &source,
                 &filter,
+                destination,
             )),
             Filter::BlurFilter(filter) => descriptors.filters.blur.apply(
                 descriptors,
@@ -344,6 +379,7 @@ impl Filters {
                 &filter,
                 &self.blur,
                 (0.0, 0.0),
+                destination,
             )),
             Filter::DropShadowFilter(filter) => Some(DropShadowFilter::apply(
                 descriptors,
@@ -354,6 +390,7 @@ impl Filters {
                 &filter,
                 &self.blur,
                 &self.glow,
+                destination,
             )),
             Filter::BevelFilter(filter) => Some(descriptors.filters.bevel.apply(
                 descriptors,
@@ -406,12 +443,10 @@ impl Filters {
                 uploads,
                 &source,
                 &Default::default(),
+                destination,
             )
         });
 
-        // We're about to perform a copy, so make sure that we've applied
-        // a clear (in case no other draw commands were issued, we still need
-        // the background clear color applied)
         target.ensure_cleared(draw_encoder);
         target
     }
