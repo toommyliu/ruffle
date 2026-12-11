@@ -651,83 +651,89 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let mut atlas = CacheAtlas::default();
         for entry in cache_entries {
             crate::stats::count(&crate::stats::CACHE_DRAWS);
-            let Err(entry) = atlas.try_add(entry) else {
-                continue;
-            };
-            let texture = as_texture(&entry.handle);
-            let surface = Surface::new(
-                &self.descriptors,
-                self.surface.quality(),
-                texture.texture.width(),
-                texture.texture.height(),
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
-            if entry.filters.is_empty() {
-                surface.draw_commands(
-                    RenderTargetMode::ExistingWithColor(
-                        texture.texture.clone(),
-                        texture.view().clone(),
-                        wgpu::Color {
-                            r: f64::from(entry.clear.r) / 255.0,
-                            g: f64::from(entry.clear.g) / 255.0,
-                            b: f64::from(entry.clear.b) / 255.0,
-                            a: f64::from(entry.clear.a) / 255.0,
-                        },
-                    ),
-                    &self.descriptors,
-                    &self.meshes,
-                    entry.commands,
-                    &mut self.active_frame.uploads,
-                    &mut self.chunk_buffers,
-                    &mut self
-                        .profiler
-                        .scope("Draw to CAB", &mut self.active_frame.command_encoder),
-                    LayerRef::None,
-                    &mut self.offscreen_texture_pool,
-                );
-            } else {
-                let mut scope = self
-                    .profiler
-                    .scope("Filters", &mut self.active_frame.command_encoder);
-                // The content goes in a pooled texture rather than the cache,
-                // so the last filter can render straight into the cache (a
-                // one-pass blur has to read somewhere else).
-                let target = surface.draw_commands(
-                    RenderTargetMode::FreshWithColor(wgpu::Color {
-                        r: f64::from(entry.clear.r) / 255.0,
-                        g: f64::from(entry.clear.g) / 255.0,
-                        b: f64::from(entry.clear.b) / 255.0,
-                        a: f64::from(entry.clear.a) / 255.0,
-                    }),
-                    &self.descriptors,
-                    &self.meshes,
-                    entry.commands,
-                    &mut self.active_frame.uploads,
-                    &mut self.chunk_buffers,
-                    &mut scope.scope("Draw to CAB"),
-                    LayerRef::None,
-                    &mut self.offscreen_texture_pool,
-                );
-                filter_into_cache(
-                    &self.descriptors,
-                    &mut scope,
-                    &mut self.offscreen_texture_pool,
-                    &mut self.active_frame.uploads,
-                    FilterSource::for_entire_texture(target.color_texture(), target.color_view()),
-                    entry.filters,
-                    texture,
-                );
+            if let Err(entry) = atlas.try_add(entry, &self.descriptors) {
+                self.draw_cache(entry);
             }
-            // Periodically flush GPU work to prevent OOM when many cache entries
-            // accumulate (e.g. when a large container's cacheAsBitmap is skipped
-            // but its hundreds of children each have their own bitmap caches).
-            self.active_frame.maybe_flush(&self.descriptors);
         }
         self.draw_cache_atlas(atlas);
     }
 
+    fn draw_cache(&mut self, entry: BitmapCacheEntry) {
+        let texture = as_texture(&entry.handle);
+        let surface = Surface::new(
+            &self.descriptors,
+            self.surface.quality(),
+            texture.texture.width(),
+            texture.texture.height(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        if entry.filters.is_empty() {
+            surface.draw_commands(
+                RenderTargetMode::ExistingWithColor(
+                    texture.texture.clone(),
+                    texture.view().clone(),
+                    wgpu::Color {
+                        r: f64::from(entry.clear.r) / 255.0,
+                        g: f64::from(entry.clear.g) / 255.0,
+                        b: f64::from(entry.clear.b) / 255.0,
+                        a: f64::from(entry.clear.a) / 255.0,
+                    },
+                ),
+                &self.descriptors,
+                &self.meshes,
+                entry.commands,
+                &mut self.active_frame.uploads,
+                &mut self.chunk_buffers,
+                &mut self
+                    .profiler
+                    .scope("Draw to CAB", &mut self.active_frame.command_encoder),
+                LayerRef::None,
+                &mut self.offscreen_texture_pool,
+            );
+        } else {
+            let mut scope = self
+                .profiler
+                .scope("Filters", &mut self.active_frame.command_encoder);
+            // The content goes in a pooled texture rather than the cache,
+            // so the last filter can render straight into the cache (a
+            // one-pass blur has to read somewhere else).
+            let target = surface.draw_commands(
+                RenderTargetMode::FreshWithColor(wgpu::Color {
+                    r: f64::from(entry.clear.r) / 255.0,
+                    g: f64::from(entry.clear.g) / 255.0,
+                    b: f64::from(entry.clear.b) / 255.0,
+                    a: f64::from(entry.clear.a) / 255.0,
+                }),
+                &self.descriptors,
+                &self.meshes,
+                entry.commands,
+                &mut self.active_frame.uploads,
+                &mut self.chunk_buffers,
+                &mut scope.scope("Draw to CAB"),
+                LayerRef::None,
+                &mut self.offscreen_texture_pool,
+            );
+            filter_into_cache(
+                &self.descriptors,
+                &mut scope,
+                &mut self.offscreen_texture_pool,
+                &mut self.active_frame.uploads,
+                FilterSource::for_entire_texture(target.color_texture(), target.color_view()),
+                entry.filters,
+                texture,
+            );
+        }
+        // Periodically flush GPU work to prevent OOM when many cache entries
+        // accumulate (e.g. when a large container's cacheAsBitmap is skipped
+        // but its hundreds of children each have their own bitmap caches).
+        self.active_frame.maybe_flush(&self.descriptors);
+    }
+
     fn draw_cache_atlas(&mut self, atlas: CacheAtlas) {
-        let mut entries = atlas.entries;
+        let CacheAtlas {
+            mut entries,
+            mut blended,
+        } = atlas;
         let blur = &self.descriptors.filters.blur;
         entries.sort_by_cached_key(|entry| {
             let passes = match entry.filters.as_slice() {
@@ -752,7 +758,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 (x, y, shelf) = (0, y + shelf, 0);
             }
             if y + height > CACHE_ATLAS_SIZE {
-                self.draw_cache_atlas_page(std::mem::take(&mut page));
+                self.draw_cache_atlas_page(std::mem::take(&mut page), &mut blended);
                 (x, y, shelf) = (0, 0, 0);
             }
             page.push((entry, (x + CACHE_ATLAS_GAP, y + CACHE_ATLAS_GAP)));
@@ -760,11 +766,21 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             shelf = shelf.max(height);
         }
         if !page.is_empty() {
-            self.draw_cache_atlas_page(page);
+            self.draw_cache_atlas_page(page, &mut blended);
+        }
+        for entry in blended {
+            self.draw_cache(entry);
         }
     }
 
-    fn draw_cache_atlas_page(&mut self, mut page: Vec<(BitmapCacheEntry, (u32, u32))>) {
+    fn draw_cache_atlas_page(
+        &mut self,
+        mut page: Vec<(BitmapCacheEntry, (u32, u32))>,
+        blended: &mut Vec<BitmapCacheEntry>,
+    ) {
+        if !blended.is_empty() {
+            fill_blend_slots(&mut page, blended, &self.descriptors);
+        }
         let mut commands = CommandList::new();
         let mut contents = FnvHashMap::default();
         for (entry, (x, y)) in &mut page {
@@ -980,19 +996,16 @@ const CACHE_ATLAS_GAP: u32 = 2;
 #[derive(Default)]
 struct CacheAtlas {
     entries: Vec<BitmapCacheEntry>,
+    blended: Vec<BitmapCacheEntry>,
 }
 
 impl CacheAtlas {
-    fn try_add(&mut self, entry: BitmapCacheEntry) -> Result<(), BitmapCacheEntry> {
-        if entry.clipped
-            || entry.clear.a != 0
-            || entry.commands.commands.iter().any(|command| {
-                matches!(
-                    command,
-                    Command::Blend(..) | Command::RenderAlphaMask { .. }
-                )
-            })
-        {
+    fn try_add(
+        &mut self,
+        mut entry: BitmapCacheEntry,
+        descriptors: &Descriptors,
+    ) -> Result<(), BitmapCacheEntry> {
+        if entry.clipped || entry.clear.a != 0 {
             return Err(entry);
         }
         if !entry.filters.first().is_none_or(|filter| {
@@ -1009,8 +1022,134 @@ impl CacheAtlas {
         {
             return Err(entry);
         }
-        self.entries.push(entry);
+        let mut has_blend = false;
+        for command in &entry.commands.commands {
+            match command {
+                Command::Blend(..) => has_blend = true,
+                Command::RenderAlphaMask { .. } => return Err(entry),
+                _ => {}
+            }
+        }
+        if has_blend {
+            if descriptors.fetch_blend.is_none()
+                || crate::stats::sequential_draws()
+                || entry.clear != Color::TRANSPARENT
+                || !matches!(
+                    entry.filters.as_slice(),
+                    [] | [Filter::BlurFilter(_) | Filter::GlowFilter(_)]
+                )
+                || !crate::surface::fits_blended_slot(
+                    &mut entry.commands,
+                    texture.width(),
+                    texture.height(),
+                )
+            {
+                return Err(entry);
+            }
+            self.blended.push(entry);
+        } else {
+            self.entries.push(entry);
+        }
         Ok(())
+    }
+}
+
+struct Shelf {
+    x: u32,
+    y: u32,
+    height: u32,
+}
+
+fn fill_blend_slots(
+    page: &mut Vec<(BitmapCacheEntry, (u32, u32))>,
+    blended: &mut Vec<BitmapCacheEntry>,
+    descriptors: &Descriptors,
+) {
+    let blur = &descriptors.filters.blur;
+    let mut single = false;
+    let mut passes = 0;
+    let mut glow = false;
+    let mut reduced_glow = false;
+    let mut remaining = crate::surface::buffers::transforms_per_draw(&descriptors.limits) as usize;
+    let mut shelves: Vec<Shelf> = Vec::new();
+    for (entry, (x, y)) in page.iter() {
+        remaining = remaining.saturating_sub(entry.commands.commands.len());
+        if remaining == 0 {
+            return;
+        }
+        let texture = &as_texture(&entry.handle).texture;
+        let next_x = x + texture.width() + 2 * CACHE_ATLAS_GAP;
+        match shelves.last_mut() {
+            Some(row) if row.y == *y => {
+                row.x = next_x;
+                row.height = row.height.max(texture.height());
+            }
+            _ => shelves.push(Shelf {
+                x: next_x,
+                y: *y,
+                height: texture.height(),
+            }),
+        }
+        let (filter, is_glow) = match entry.filters.as_slice() {
+            [Filter::BlurFilter(filter)] => (filter.clone(), false),
+            [Filter::GlowFilter(filter)] => (filter.inner_blur_filter(), true),
+            _ => continue,
+        };
+        if blur.is_single_pass(&filter) {
+            single = true;
+        } else if blur.is_two_pass(&filter) {
+            passes = passes.max(filter.num_passes());
+        } else {
+            continue;
+        }
+        glow |= is_glow;
+        reduced_glow |= is_glow && blur.in_place_reduction(&filter) != (1, 1);
+    }
+    if let Some(last) = shelves.last() {
+        let y = last.y + last.height + 2 * CACHE_ATLAS_GAP;
+        shelves.push(Shelf {
+            x: CACHE_ATLAS_GAP,
+            y,
+            height: CACHE_ATLAS_SIZE.saturating_sub(y + CACHE_ATLAS_GAP),
+        });
+    }
+
+    for i in (0..blended.len()).rev() {
+        let entry = &blended[i];
+        let count = entry.commands.commands.len();
+        if count > remaining {
+            continue;
+        }
+        let filter = match entry.filters.as_slice() {
+            [] => None,
+            [Filter::BlurFilter(filter)] => Some(filter.clone()),
+            [Filter::GlowFilter(filter)] if glow && !reduced_glow => {
+                Some(filter.inner_blur_filter())
+            }
+            _ => continue,
+        };
+        if let Some(filter) = filter {
+            let fits = if blur.is_single_pass(&filter) {
+                single
+            } else {
+                blur.is_two_pass(&filter)
+                    && filter.num_passes() <= passes
+                    && blur.in_place_reduction(&filter) == (1, 1)
+            };
+            if !fits {
+                continue;
+            }
+        }
+        let texture = &as_texture(&entry.handle).texture;
+        if let Some(row) = shelves.iter_mut().find(|row| {
+            texture.height() <= row.height
+                && row.x + texture.width() + CACHE_ATLAS_GAP <= CACHE_ATLAS_SIZE
+        }) {
+            let point = (row.x, row.y);
+            row.x += texture.width() + 2 * CACHE_ATLAS_GAP;
+            remaining -= count;
+            page.push((blended.swap_remove(i), point));
+        }
     }
 }
 

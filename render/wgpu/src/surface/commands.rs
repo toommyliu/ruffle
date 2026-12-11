@@ -970,28 +970,12 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         );
     }
 
-    fn direct_blend(
-        &self,
-        commands: &CommandList,
-        blend_mode: &RenderBlendMode,
-    ) -> Option<DirectBlend> {
-        let blend = DirectBlend::for_layer(blend_mode, true)?;
-        match commands.commands.as_slice() {
-            [Command::RenderShape { shape, .. }] if as_mesh(shape).flat => {}
-            [Command::RenderBitmap { .. }] => {}
-            _ => return None,
-        }
-        (!matches!(blend, DirectBlend::Complex(_))
-            || self.parent_copy_region(&commands.commands[0]).is_some())
-        .then_some(blend)
-    }
-
     fn try_blend_directly(
         &mut self,
         commands: &mut CommandList,
         blend_mode: &RenderBlendMode,
     ) -> bool {
-        let Some(blend) = self.direct_blend(commands, blend_mode) else {
+        let Some(blend) = direct_blend(commands, blend_mode) else {
             return false;
         };
         if let DirectBlend::Complex(_) = blend {
@@ -1038,7 +1022,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         commands: &CommandList,
         blend_mode: &RenderBlendMode,
     ) -> Option<(LayerRect, PixelRegion, DirectBlend)> {
-        if self.direct_blend(commands, blend_mode).is_some()
+        if direct_blend(commands, blend_mode).is_some()
             || commands.commands.iter().any(|command| {
                 matches!(
                     command,
@@ -1256,34 +1240,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     }
 
     fn parent_copy_region(&self, command: &Command) -> Option<PixelRegion> {
-        let bounds = match command {
-            Command::RenderShape { shape, transform } => {
-                if transform.perspective_projection.is_some() {
-                    return None;
-                }
-                transform.matrix * as_mesh(shape).bounds
-            }
-            Command::RenderBitmap {
-                transform,
-                pixel_snapping,
-                region,
-                ..
-            } => {
-                if transform.perspective_projection.is_some() {
-                    return None;
-                }
-                let mut matrix = transform.matrix;
-                pixel_snapping.apply(&mut matrix);
-                matrix
-                    * swf::Rectangle {
-                        x_min: Twips::ZERO,
-                        y_min: Twips::ZERO,
-                        x_max: Twips::from_pixels(region.width().into()),
-                        y_max: Twips::from_pixels(region.height().into()),
-                    }
-            }
-            _ => return None,
-        };
+        let bounds = draw_bounds(command)?;
         let mut region = PixelRegion::from(bounds);
         region.x_min = region.x_min.saturating_sub(1);
         region.y_min = region.y_min.saturating_sub(1);
@@ -1292,6 +1249,82 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         region.clamp(self.width, self.height);
         Some(region)
     }
+}
+
+fn direct_blend(commands: &CommandList, blend_mode: &RenderBlendMode) -> Option<DirectBlend> {
+    let blend = DirectBlend::for_layer(blend_mode, true)?;
+    match commands.commands.as_slice() {
+        [Command::RenderShape { shape, .. }] if as_mesh(shape).flat => {}
+        [Command::RenderBitmap { .. }] => {}
+        _ => return None,
+    }
+    (!matches!(blend, DirectBlend::Complex(_)) || draw_bounds(&commands.commands[0]).is_some())
+        .then_some(blend)
+}
+
+fn draw_bounds(command: &Command) -> Option<swf::Rectangle<Twips>> {
+    let bounds = match command {
+        Command::RenderShape { shape, transform } => {
+            if transform.perspective_projection.is_some() {
+                return None;
+            }
+            transform.matrix * as_mesh(shape).bounds
+        }
+        Command::RenderBitmap {
+            transform,
+            pixel_snapping,
+            region,
+            ..
+        } => {
+            if transform.perspective_projection.is_some() {
+                return None;
+            }
+            let mut matrix = transform.matrix;
+            pixel_snapping.apply(&mut matrix);
+            matrix
+                * swf::Rectangle {
+                    x_min: Twips::ZERO,
+                    y_min: Twips::ZERO,
+                    x_max: Twips::from_pixels(region.width().into()),
+                    y_max: Twips::from_pixels(region.height().into()),
+                }
+        }
+        _ => return None,
+    };
+    Some(bounds)
+}
+
+pub(crate) fn fits_blended_slot(commands: &mut CommandList, width: u32, height: u32) -> bool {
+    let right = Twips::from_pixels_i32(width as i32);
+    let bottom = Twips::from_pixels_i32(height as i32);
+    commands.commands.iter_mut().all(|command| {
+        let draw = match command {
+            Command::Blend(content, mode) => {
+                if direct_blend(content, mode).is_none() {
+                    return false;
+                }
+                &mut content.commands[0]
+            }
+            draw => draw,
+        };
+        if let Command::RenderBitmap {
+            pixel_snapping,
+            transform,
+            ..
+        } = draw
+        {
+            // Half-pixel ties can round differently after translation into the page.
+            pixel_snapping.apply(&mut transform.matrix);
+            *pixel_snapping = PixelSnapping::Never;
+        }
+        draw_bounds(draw).is_some_and(|bounds| {
+            bounds.is_valid()
+                && bounds.x_min >= Twips::ZERO
+                && bounds.x_max <= right
+                && bounds.y_min >= Twips::ZERO
+                && bounds.y_max <= bottom
+        })
+    })
 }
 
 impl CommandHandler for WgpuCommandHandler<'_, '_> {

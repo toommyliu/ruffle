@@ -7,6 +7,7 @@ pub mod target;
 
 use self::chunk::{Chunk, ChunkBlendMode, CommandRenderer, DrawCommand};
 use self::commands::chunk_blends;
+pub(crate) use self::commands::fits_blended_slot;
 use crate::backend::RenderTargetMode;
 use crate::blend::ComplexBlend;
 use crate::buffer_pool::{FrameUploads, TexturePool};
