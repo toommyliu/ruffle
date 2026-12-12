@@ -29,6 +29,7 @@ mod surface;
 mod time;
 
 use alloc::{
+    collections::VecDeque,
     string::{String, ToString as _},
     sync::Arc,
     vec::Vec,
@@ -398,6 +399,10 @@ struct AdapterShared {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     disabilities: PrivateDisabilities,
     private_caps: PrivateCapabilities,
+    /// Highest MSL language version accepted by `device`'s compiler, initialized to
+    /// `private_caps.msl_version` and lowered monotonically if `newLibraryWithSource` rejects the
+    /// requested standard at runtime.
+    effective_msl_version: atomic::AtomicUsize,
     private_texture_format_caps: PrivateTextureFormatCapabilities,
     settings: Settings,
     presentation_timer: time::PresentationTimer,
@@ -416,13 +421,32 @@ impl AdapterShared {
         log::debug!("{private_caps:#?}");
         log::debug!("{private_texture_format_caps:#?}");
 
+        let effective_msl_version = atomic::AtomicUsize::new(private_caps.msl_version.0);
         Self {
             disabilities: PrivateDisabilities::new(&device),
             private_caps,
+            effective_msl_version,
             private_texture_format_caps,
             device,
             settings: Settings::default(),
             presentation_timer: time::PresentationTimer::new(),
+        }
+    }
+
+    fn msl_version(&self) -> MTLLanguageVersion {
+        MTLLanguageVersion(self.effective_msl_version.load(atomic::Ordering::Relaxed))
+    }
+
+    fn lower_msl_version(&self, version: MTLLanguageVersion) {
+        let prev = self
+            .effective_msl_version
+            .fetch_min(version.0, atomic::Ordering::Relaxed);
+        if prev > version.0 {
+            log::warn!(
+                "Metal compiler rejected MSL {:?}; downgraded to {:?}",
+                MTLLanguageVersion(prev),
+                version
+            );
         }
     }
 
@@ -685,6 +709,21 @@ impl crate::Queue for Queue {
         _surface_textures: &[&SurfaceTexture],
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
+        // Every command buffer of this submission is counted before any is
+        // committed, so a fast one cannot complete the submission early.
+        // Once registered, a failure to create a command buffer loses the
+        // fence, as the submission can never complete.
+        let fence_lost = || {
+            signal_fence.sync.0.lock().lost = true;
+            signal_fence.sync.1.notify_all();
+            crate::DeviceError::Lost
+        };
+        signal_fence
+            .sync
+            .0
+            .lock()
+            .in_flight
+            .push_back((signal_value, command_buffers.len().max(1)));
         autoreleasepool(|_| {
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
@@ -720,8 +759,10 @@ impl crate::Queue for Queue {
                         .shared
                         .raw
                         .commandBufferWithUnretainedReferences()
-                        .ok_or(crate::DeviceError::Lost)?;
+                        .ok_or_else(fence_lost)?;
                     wait_cb.setLabel(Some(ns_string!("(wgpu internal) Wait")));
+                    signal_fence.sync.0.lock().add_command_buffer(signal_value);
+                    signal_fence.attach_completed_handler(&wait_cb, signal_value);
                     for (event, value) in waits.drain(..) {
                         wait_cb.encodeWaitForEvent_value(event.as_ref(), value);
                     }
@@ -736,12 +777,6 @@ impl crate::Queue for Queue {
             }
 
             let extra_command_buffer = {
-                let fence_sync = Arc::clone(&signal_fence.sync);
-                let block = block2::RcBlock::new(move |_cmd_buf| {
-                    *fence_sync.0.lock() = signal_value;
-                    fence_sync.1.notify_all();
-                });
-
                 let raw = match command_buffers.last() {
                     Some(&cmd_buf) => cmd_buf.raw.clone(),
                     None => {
@@ -750,17 +785,10 @@ impl crate::Queue for Queue {
                         self.shared
                             .raw
                             .commandBufferWithUnretainedReferences()
-                            .ok_or(crate::DeviceError::Lost)?
+                            .ok_or_else(fence_lost)?
                     }
                 };
                 raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
-                unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
-
-                signal_fence.maintain();
-                signal_fence
-                    .pending_command_buffers
-                    .write()
-                    .push((signal_value, raw.clone()));
 
                 if let Some(shared_event) = &signal_fence.shared_event {
                     raw.encodeSignalEvent_value(shared_event.as_ref(), signal_value);
@@ -783,6 +811,7 @@ impl crate::Queue for Queue {
             };
 
             for cmd_buffer in command_buffers {
+                signal_fence.attach_completed_handler(&cmd_buffer.raw, signal_value);
                 cmd_buffer.raw.commit();
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
@@ -795,6 +824,7 @@ impl crate::Queue for Queue {
             }
 
             if let Some(raw) = extra_command_buffer {
+                signal_fence.attach_completed_handler(&raw, signal_value);
                 raw.commit();
             }
             Ok(())
@@ -1251,18 +1281,57 @@ impl crate::DynQuerySet for QuerySet {}
 unsafe impl Send for QuerySet {}
 unsafe impl Sync for QuerySet {}
 
+/// Progress of the submissions signalling a [`Fence`].
+#[derive(Debug, Default)]
+struct FenceState {
+    /// The highest value whose submission, and every earlier one, finished.
+    completed: crate::FenceValue,
+    /// Submissions in submit order, with the number of their command buffers
+    /// still running.
+    in_flight: VecDeque<(crate::FenceValue, usize)>,
+    /// Some command buffer ended with an error.
+    lost: bool,
+}
+
+impl FenceState {
+    fn add_command_buffer(&mut self, value: crate::FenceValue) {
+        let entry = self.in_flight.iter_mut().rev().find(|e| e.0 == value);
+        entry.expect("submission is not in flight").1 += 1;
+    }
+
+    fn finish_command_buffer(&mut self, value: crate::FenceValue) {
+        let entry = self.in_flight.iter_mut().rev().find(|e| e.0 == value);
+        entry.expect("submission is not in flight").1 -= 1;
+        while let Some(&(value, 0)) = self.in_flight.front() {
+            self.completed = self.completed.max(value);
+            self.in_flight.pop_front();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Fence {
-    sync: Arc<(Mutex<crate::FenceValue>, Condvar)>,
-    /// The pending fence values have to be ascending.
-    pending_command_buffers: RwLock<Vec<PendingCommandBuffer>>,
+    sync: Arc<(Mutex<FenceState>, Condvar)>,
     shared_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
 }
 
-type PendingCommandBuffer = (
-    crate::FenceValue,
-    Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-);
+/// Logs the failure of `cmd_buf` if it ended with an error, and returns whether it did: any error
+/// loses the device, as in Dawn and gfx-rs/wgpu#10875 (a Rune patch until a wgpu release has it).
+fn command_buffer_failed(cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
+    if cmd_buf.status() != MTLCommandBufferStatus::Error {
+        return false;
+    }
+    let label = cmd_buf.label();
+    let error = cmd_buf.error();
+    log::error!(
+        "Metal command buffer {:?} failed: {}",
+        label.as_deref().map(|l| l.to_string()),
+        error
+            .as_deref()
+            .map_or_else(String::new, |e| e.localizedDescription().to_string()),
+    );
+    true
+}
 
 impl crate::DynFence for Fence {}
 
@@ -1270,25 +1339,34 @@ unsafe impl Send for Fence {}
 unsafe impl Sync for Fence {}
 
 impl Fence {
-    fn get_latest(&self) -> crate::FenceValue {
-        let mut max_value = *self.sync.0.lock();
-        let pending_command_buffers = self.pending_command_buffers.read();
-        for &(value, ref cmd_buf) in pending_command_buffers.iter() {
-            match cmd_buf.status() {
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => {
-                    max_value = value;
-                }
-                _ => {}
-            }
+    fn get_latest(&self) -> Result<crate::FenceValue, crate::DeviceError> {
+        let state = self.sync.0.lock();
+        if state.lost {
+            Err(crate::DeviceError::Lost)
+        } else {
+            Ok(state.completed)
         }
-        max_value
     }
 
-    fn maintain(&self) {
-        let latest = self.get_latest();
-        self.pending_command_buffers
-            .write()
-            .retain(|&(value, _)| value > latest);
+    /// Makes `cmd_buf` count towards the completion of submission `value`,
+    /// which must be in flight.
+    fn attach_completed_handler(
+        &self,
+        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+        value: crate::FenceValue,
+    ) {
+        let sync = Arc::clone(&self.sync);
+        let block = block2::RcBlock::new(
+            move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let failed = command_buffer_failed(unsafe { cmd_buf.as_ref() });
+                let mut state = sync.0.lock();
+                state.lost |= failed;
+                state.finish_command_buffer(value);
+                drop(state);
+                sync.1.notify_all();
+            },
+        );
+        unsafe { cmd_buf.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
     }
 
     pub fn raw_shared_event(&self) -> Option<&ProtocolObject<dyn MTLSharedEvent>> {
@@ -1408,4 +1486,134 @@ pub enum OsType {
     Ios,
     Tvos,
     VisionOs,
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    fn fence() -> Fence {
+        Fence { sync: Arc::new((Mutex::new(FenceState::default()), Condvar::new())), shared_event: None }
+    }
+
+    /// What a command buffer's completion handler does (`Fence::attach_completed_handler`).
+    fn finish(fence: &Fence, value: crate::FenceValue, failed: bool) {
+        let mut state = fence.sync.0.lock();
+        state.lost |= failed;
+        state.finish_command_buffer(value);
+    }
+
+    #[test]
+    fn a_submission_finishes_with_its_last_command_buffer_in_any_order() {
+        let f = fence();
+        f.sync.0.lock().in_flight.push_back((1, 2));
+        f.sync.0.lock().in_flight.push_back((2, 1));
+        finish(&f, 2, false);
+        assert_eq!(f.get_latest().unwrap(), 0, "a later submission doesn't finish an earlier one");
+        finish(&f, 1, false);
+        assert_eq!(f.get_latest().unwrap(), 0, "one of its two command buffers is still running");
+        finish(&f, 1, false);
+        assert_eq!(f.get_latest().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_failed_submission_never_reads_as_finished() {
+        let f = fence();
+        f.sync.0.lock().in_flight.push_back((1, 2));
+        // The last command buffer completes first; the earlier one fails after.
+        finish(&f, 1, false);
+        assert_eq!(f.get_latest().unwrap(), 0);
+        finish(&f, 1, true);
+        // The loss and the fence's advance are one change: no read sees the value without it.
+        assert!(f.get_latest().is_err());
+        assert_eq!(f.sync.0.lock().completed, 1);
+    }
+}
+
+#[cfg(test)]
+mod msl_version_tests {
+    use super::*;
+
+    #[test]
+    fn metal3_keeps_os_version_and_metal2_caps_at_3_1() {
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version4_0, true),
+            MTLLanguageVersion::Version4_0,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_2, true),
+            MTLLanguageVersion::Version3_2,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version4_0, false),
+            MTLLanguageVersion::Version3_1,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_2, false),
+            MTLLanguageVersion::Version3_1,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_1, false),
+            MTLLanguageVersion::Version3_1,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version3_0, false),
+            MTLLanguageVersion::Version3_0,
+        );
+        assert_eq!(
+            adapter::cap_msl_version_for_device(MTLLanguageVersion::Version2_4, false),
+            MTLLanguageVersion::Version2_4,
+        );
+    }
+
+    #[test]
+    fn fallback_ladder_descends_to_2_3() {
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version4_0),
+            Some(MTLLanguageVersion::Version3_2),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version3_2),
+            Some(MTLLanguageVersion::Version3_1),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version3_1),
+            Some(MTLLanguageVersion::Version3_0),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version3_0),
+            Some(MTLLanguageVersion::Version2_4),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version2_4),
+            Some(MTLLanguageVersion::Version2_3),
+        );
+        assert_eq!(
+            device::next_lower_msl_version(MTLLanguageVersion::Version2_3),
+            None,
+        );
+    }
+
+    #[test]
+    fn detects_msl_version_rejection_errors() {
+        assert!(device::is_msl_version_rejection(
+            "error: invalid value 'metal3.2' in '-std=metal3.2'"
+        ));
+        assert!(device::is_msl_version_rejection(
+            "Compiler failed to build request"
+        ));
+        assert!(device::is_msl_version_rejection(
+            "unsupported language version"
+        ));
+        assert!(!device::is_msl_version_rejection(
+            "program_source:1:1: error: use of undeclared identifier 'foo'"
+        ));
+        assert_eq!(
+            device::format_msl_fallback_error(
+                "Metal: invalid".into(),
+                &[MTLLanguageVersion::Version3_0, MTLLanguageVersion::Version2_4],
+            ),
+            "Metal: invalid (also rejected MSL 3.0, 2.4)",
+        );
+    }
 }
