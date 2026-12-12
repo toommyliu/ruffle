@@ -22,7 +22,7 @@ use std::any::Any;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -39,11 +39,11 @@ pub struct GuiController {
     egui_renderer: egui_wgpu::Renderer,
     gui: RuffleGui,
     window: Arc<Window>,
-    last_update: Instant,
-    repaint_after: Duration,
+    next_repaint: Option<Instant>,
+    egui_active: bool,
     surface: wgpu::Surface<'static>,
     surface_format: wgpu::TextureFormat,
-    movie_view_renderer: Arc<MovieViewRenderer>,
+    movie_view_renderer: Option<Arc<MovieViewRenderer>>,
     // Note that `window.get_inner_size` can change at any point on x11, even between two lines of code.
     // Use this instead.
     size: PhysicalSize<u32>,
@@ -133,13 +133,18 @@ impl GuiController {
         );
         egui_winit.set_max_texture_side(descriptors.limits.max_texture_dimension_2d as usize);
 
-        let movie_view_renderer = Arc::new(MovieViewRenderer::new(
-            &descriptors.device,
-            surface_format,
-            window.fullscreen().is_none() && !no_gui,
-            size.height,
-            window.scale_factor(),
-        ));
+        let direct = no_gui
+            && preferred_formats.contains(&surface_format)
+            && !cfg!(feature = "tracy_images");
+        let movie_view_renderer = (!direct).then(|| {
+            Arc::new(MovieViewRenderer::new(
+                &descriptors.device,
+                surface_format,
+                window.fullscreen().is_none() && !no_gui,
+                size.height,
+                window.scale_factor(),
+            ))
+        });
         let egui_renderer = egui_wgpu::Renderer::new(
             &descriptors.device,
             surface_format,
@@ -175,8 +180,8 @@ impl GuiController {
             egui_renderer,
             gui,
             window,
-            last_update: Instant::now(),
-            repaint_after: Duration::ZERO,
+            next_repaint: Some(Instant::now()),
+            egui_active: true,
             surface,
             surface_format,
             movie_view_renderer,
@@ -226,12 +231,14 @@ impl GuiController {
                 view_formats: Default::default(),
             },
         );
-        self.movie_view_renderer.update_resolution(
-            &self.descriptors,
-            self.window.fullscreen().is_none() && !self.no_gui,
-            self.size.height,
-            self.window.scale_factor(),
-        );
+        if let Some(renderer) = &self.movie_view_renderer {
+            renderer.update_resolution(
+                &self.descriptors,
+                self.window.fullscreen().is_none() && !self.no_gui,
+                self.size.height,
+                self.window.scale_factor(),
+            );
+        }
     }
 
     #[must_use]
@@ -260,7 +267,7 @@ impl GuiController {
 
         let response = self.egui_winit.on_window_event(&self.window, event);
         if response.repaint {
-            self.window.request_redraw();
+            self.request_gui_redraw();
         }
         response.consumed
     }
@@ -268,7 +275,7 @@ impl GuiController {
     pub fn close_movie(&mut self, player: &mut PlayerController) {
         player.destroy();
         self.gui.on_player_destroyed();
-        self.window.request_redraw();
+        self.request_gui_redraw();
     }
 
     pub fn create_movie(
@@ -280,14 +287,21 @@ impl GuiController {
         tracing::info!("Opening {}", content_descriptor.describe());
 
         self.close_movie(player);
-        let movie_view = MovieView::new(
-            self.movie_view_renderer.clone(),
-            &self.descriptors.device,
-            self.size.width,
-            self.size.height,
-            #[cfg(feature = "tracy_images")]
-            self.tracy_frame_captures.clone(),
-        );
+        let movie_view = match &self.movie_view_renderer {
+            None => MovieView::Surface {
+                size: self.size,
+                format: self.surface_format,
+                view: Default::default(),
+            },
+            Some(renderer) => MovieView::texture(
+                renderer.clone(),
+                &self.descriptors.device,
+                self.size.width,
+                self.size.height,
+                #[cfg(feature = "tracy_images")]
+                self.tracy_frame_captures.clone(),
+            ),
+        };
         player.create(&opt, &content_descriptor, movie_view);
         self.gui.on_player_created(
             opt,
@@ -299,7 +313,7 @@ impl GuiController {
     }
 
     pub fn height_offset(&self) -> f64 {
-        if self.window.fullscreen().is_some() || self.no_gui {
+        if self.no_gui || self.window.fullscreen().is_some() {
             0.0
         } else {
             MENU_HEIGHT as f64 * self.window.scale_factor()
@@ -367,31 +381,60 @@ impl GuiController {
                 .set_target(&self.descriptors.device, None);
         }
 
-        let raw_input = self.egui_winit.take_egui_input(&self.window);
-        let show_menu = self.window.fullscreen().is_none() && !self.no_gui;
-        self.last_update = Instant::now();
-        let mut full_output = self.egui_winit.egui_ctx().run_ui(raw_input, |ui| {
-            self.gui.update(
-                self.egui_winit.egui_ctx(),
-                ui,
-                show_menu,
-                player.as_deref_mut(),
-                if show_menu {
-                    MENU_HEIGHT as f64 * self.window.scale_factor()
-                } else {
-                    0.0
-                },
-            );
-        });
-        self.repaint_after = full_output
-            .viewport_output
-            .get(&ViewportId::ROOT)
-            .expect("Root viewport must exist")
-            .repaint_delay;
+        let surface_view = surface_texture.texture.create_view(&Default::default());
+        let mut movie_texture = None;
+        if let Some(player) = player.as_deref_mut() {
+            let renderer =
+                <dyn Any>::downcast_ref::<WgpuRenderBackend<MovieView>>(player.renderer_mut())
+                    .expect("Renderer must be correct type");
+            movie_texture = renderer.target().begin_frame(&surface_view);
+            player.render();
+            #[cfg(feature = "stats")]
+            crate::stats::render();
+        }
+        self.render_gui(&surface_view, player.as_deref_mut(), movie_texture);
 
-        // If we're not in a UI, tell egui which cursor we prefer to use instead
-        if !self.egui_winit.egui_ctx().egui_wants_pointer_input()
-            && let Some(player) = player.as_deref()
+        self.window.pre_present_notify();
+        self.descriptors.queue.present(surface_texture);
+        #[cfg(feature = "stats")]
+        crate::stats::present();
+        #[cfg(feature = "tracy")]
+        tracing_tracy::client::frame_mark();
+        #[cfg(feature = "tracy_images")]
+        self.tracy_frame_captures.finish_frame();
+        Ok(())
+    }
+
+    fn render_gui(
+        &mut self,
+        surface_view: &wgpu::TextureView,
+        mut player: Option<&mut Player>,
+        movie_texture: Option<wgpu::BindGroup>,
+    ) {
+        let direct = player.is_some() && movie_texture.is_none();
+        let mut full_output = if self.egui_active {
+            let raw_input = self.egui_winit.take_egui_input(&self.window);
+            let offset = self.height_offset();
+            let now = Instant::now();
+            let output = self.egui_winit.egui_ctx().run_ui(raw_input, |ui| {
+                self.gui.update(
+                    self.egui_winit.egui_ctx(),
+                    ui,
+                    offset != 0.0,
+                    player.as_deref_mut(),
+                    offset,
+                );
+            });
+            self.next_repaint =
+                now.checked_add(output.viewport_output[&ViewportId::ROOT].repaint_delay);
+            self.egui_active = !direct || !output.shapes.is_empty() || self.next_repaint.is_some();
+            output
+        } else {
+            egui::FullOutput::default()
+        };
+
+        if (!self.egui_active || !self.egui_winit.egui_ctx().egui_wants_pointer_input())
+            && let Some(player) = player
         {
             full_output.platform_output.cursor_icon =
                 <dyn Any>::downcast_ref::<DesktopUiBackend>(player.ui())
@@ -400,6 +443,10 @@ impl GuiController {
         }
         self.egui_winit
             .handle_platform_output(&self.window, full_output.platform_output);
+
+        if direct && full_output.shapes.is_empty() && full_output.textures_delta.is_empty() {
+            return;
+        }
 
         let clipped_primitives = self
             .egui_winit
@@ -438,25 +485,18 @@ impl GuiController {
             &screen_descriptor,
         );
 
-        let movie_view = if let Some(player) = player.as_deref_mut() {
-            let renderer =
-                <dyn Any>::downcast_ref::<WgpuRenderBackend<MovieView>>(player.renderer_mut())
-                    .expect("Renderer must be correct type");
-            Some(renderer.target())
-        } else {
-            None
-        };
-
         {
-            let surface_view = surface_texture.texture.create_view(&Default::default());
-
             let mut render_pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &surface_view,
+                        view: surface_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            load: if direct {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                            },
                             store: wgpu::StoreOp::Store,
                         },
                         depth_slice: None,
@@ -466,8 +506,8 @@ impl GuiController {
                 })
                 .forget_lifetime();
 
-            if let Some(movie_view) = movie_view {
-                movie_view.render(&self.movie_view_renderer, &mut render_pass);
+            if let (Some(renderer), Some(movie)) = (&self.movie_view_renderer, movie_texture) {
+                renderer.render(&movie, &mut render_pass);
             }
 
             self.egui_renderer
@@ -490,16 +530,11 @@ impl GuiController {
         for id in full_output.textures_delta.free.drain() {
             self.egui_renderer.free_texture(&id);
         }
+    }
 
-        self.window.pre_present_notify();
-        self.descriptors.queue.present(surface_texture);
-        #[cfg(feature = "stats")]
-        crate::stats::present();
-        #[cfg(feature = "tracy")]
-        tracing_tracy::client::frame_mark();
-        #[cfg(feature = "tracy_images")]
-        self.tracy_frame_captures.finish_frame();
-        Ok(())
+    fn request_gui_redraw(&mut self) {
+        self.egui_active = true;
+        self.window.request_redraw();
     }
 
     pub fn show_context_menu(
@@ -508,6 +543,7 @@ impl GuiController {
         close_event: PlayerEvent,
     ) {
         self.gui.show_context_menu(menu, close_event);
+        self.request_gui_redraw();
     }
 
     pub fn is_context_menu_visible(&self) -> bool {
@@ -515,16 +551,17 @@ impl GuiController {
     }
 
     pub fn next_repaint_time(&self) -> Option<Instant> {
-        self.last_update.checked_add(self.repaint_after)
+        self.next_repaint
     }
 
     pub fn show_open_dialog(&mut self) {
-        self.gui.dialogs.open_file_advanced()
+        self.gui.dialogs.open_file_advanced();
+        self.request_gui_redraw();
     }
 
     pub fn open_dialog(&mut self, dialog_event: DialogDescriptor) {
         self.gui.dialogs.open_dialog(dialog_event);
-        self.window.request_redraw();
+        self.request_gui_redraw();
     }
 
     pub fn set_ime_allowed(&self, allowed: bool) {
@@ -552,13 +589,10 @@ impl GuiController {
 
         let launch_options = self.gui.dialogs.saved_launch_options();
         let player_options = launch_options.player.clone();
-        self.gui
-            .dialogs
-            .open_dialog(DialogDescriptor::ExportBundle(Box::new(
-                ExportBundleDialogConfiguration::new(content_descriptor, player_options),
-            )));
+        self.open_dialog(DialogDescriptor::ExportBundle(Box::new(
+            ExportBundleDialogConfiguration::new(content_descriptor, player_options),
+        )));
         self.gui.on_player_destroyed();
-        self.window.request_redraw();
     }
 }
 

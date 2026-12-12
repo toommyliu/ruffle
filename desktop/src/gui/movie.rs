@@ -2,8 +2,10 @@ use crate::gui::MENU_HEIGHT;
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
+use winit::dpi::PhysicalSize;
 
 #[derive(Debug)]
 pub struct MovieViewRenderer {
@@ -149,19 +151,33 @@ impl MovieViewRenderer {
             bytemuck::cast_slice(&get_vertices(has_menu, height, scale_factor)),
         );
     }
+
+    pub fn render(&self, bind_group: &wgpu::BindGroup, render_pass: &mut wgpu::RenderPass<'_>) {
+        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_bind_group(0, bind_group, &[]);
+        render_pass.set_vertex_buffer(0, self.vertices.slice(..));
+        render_pass.draw(0..6, 0..1);
+    }
 }
 
 #[derive(Debug)]
-pub struct MovieView {
-    renderer: Arc<MovieViewRenderer>,
-    texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
-    #[cfg(feature = "tracy_images")]
-    tracy_frame_captures: crate::tracy::FrameCapturesHolder,
+pub enum MovieView {
+    Surface {
+        size: PhysicalSize<u32>,
+        format: wgpu::TextureFormat,
+        view: RefCell<Option<wgpu::TextureView>>,
+    },
+    Texture {
+        renderer: Arc<MovieViewRenderer>,
+        view: wgpu::TextureView,
+        bind_group: wgpu::BindGroup,
+        #[cfg(feature = "tracy_images")]
+        tracy_frame_captures: crate::tracy::FrameCapturesHolder,
+    },
 }
 
 impl MovieView {
-    pub fn new(
+    pub fn texture(
         renderer: Arc<MovieViewRenderer>,
         device: &wgpu::Device,
         width: u32,
@@ -199,24 +215,23 @@ impl MovieView {
         });
         #[cfg(feature = "tracy_images")]
         tracy_frame_captures.set_target(device, Some(&texture));
-        Self {
+        Self::Texture {
             renderer,
-            texture,
+            view,
             bind_group,
             #[cfg(feature = "tracy_images")]
             tracy_frame_captures,
         }
     }
 
-    pub fn render(
-        &self,
-        renderer: &MovieViewRenderer,
-        render_pass: &mut wgpu::RenderPass<'static>,
-    ) {
-        render_pass.set_pipeline(&renderer.pipeline);
-        render_pass.set_bind_group(0, &self.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, renderer.vertices.slice(..));
-        render_pass.draw(0..6, 0..1);
+    pub fn begin_frame(&self, surface_view: &wgpu::TextureView) -> Option<wgpu::BindGroup> {
+        match self {
+            Self::Surface { view, .. } => {
+                view.replace(Some(surface_view.clone()));
+                None
+            }
+            Self::Texture { bind_group, .. } => Some(bind_group.clone()),
+        }
     }
 }
 
@@ -224,32 +239,52 @@ impl RenderTarget for MovieView {
     type Frame = MovieViewFrame;
 
     fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        *self = MovieView::new(
-            self.renderer.clone(),
-            device,
-            width,
-            height,
-            #[cfg(feature = "tracy_images")]
-            self.tracy_frame_captures.clone(),
-        );
+        match self {
+            Self::Surface { size, .. } => *size = PhysicalSize::new(width, height),
+            Self::Texture {
+                renderer,
+                #[cfg(feature = "tracy_images")]
+                tracy_frame_captures,
+                ..
+            } => {
+                *self = Self::texture(
+                    renderer.clone(),
+                    device,
+                    width,
+                    height,
+                    #[cfg(feature = "tracy_images")]
+                    tracy_frame_captures.clone(),
+                );
+            }
+        }
     }
 
     fn format(&self) -> wgpu::TextureFormat {
-        self.texture.format()
+        match self {
+            Self::Surface { format, .. } => *format,
+            Self::Texture { view, .. } => view.texture().format(),
+        }
     }
 
     fn width(&self) -> u32 {
-        self.texture.width()
+        match self {
+            Self::Surface { size, .. } => size.width,
+            Self::Texture { view, .. } => view.texture().width(),
+        }
     }
 
     fn height(&self) -> u32 {
-        self.texture.height()
+        match self {
+            Self::Surface { size, .. } => size.height,
+            Self::Texture { view, .. } => view.texture().height(),
+        }
     }
 
     fn get_next_texture(&mut self) -> Option<Self::Frame> {
-        Some(MovieViewFrame(
-            self.texture.create_view(&Default::default()),
-        ))
+        match self {
+            Self::Surface { view, .. } => view.take().map(MovieViewFrame),
+            Self::Texture { view, .. } => Some(MovieViewFrame(view.clone())),
+        }
     }
 
     fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
