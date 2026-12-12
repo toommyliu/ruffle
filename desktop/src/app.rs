@@ -54,17 +54,10 @@ impl MainWindow {
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
             if !self.minimized && !self.occluded {
-                let mut player = self.player.get();
-                if let Some(ref mut player) = player {
-                    if !player.is_playing() {
-                        self.time = Instant::now();
-                    }
-                    // Even if the movie is paused, user interaction with debug tools can change the render output
-                    player.render();
-                    #[cfg(feature = "stats")]
-                    crate::stats::render();
+                let player = self.player.get();
+                if player.as_ref().is_some_and(|player| !player.is_playing()) {
+                    self.time = Instant::now();
                 }
-
                 if self.gui.render(player).is_err() {
                     self.occluded = true;
                 }
