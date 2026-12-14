@@ -11,10 +11,10 @@ use crate::avm2::vtable::VTable;
 use crate::avm2::{Error, Multiname, QName};
 use crate::context::UpdateContext;
 use crate::string::AvmString;
-use gc_arena::barrier::{field, unlock};
+use gc_arena::barrier::{Write, unlock};
 use gc_arena::{
     Collect, DynamicRoot, Finalization, Gc, GcWeak, Mutation, Rootable,
-    lock::{Lock, RefLock},
+    lock::{Lock, OnceLock, RefLock},
 };
 use std::cell::{Ref, RefMut};
 use std::fmt::Debug;
@@ -63,8 +63,8 @@ pub struct ScriptObjectData<'gc> {
     /// Values stored on this object.
     values: RefLock<DynamicMap<DynamicKey<'gc>, Value<'gc>>>,
 
-    /// Slots stored on this object.
-    slots: Box<[Lock<Value<'gc>>]>,
+    /// Slots stored on this object, once one differs from the vtable's defaults.
+    slots: OnceLock<Box<[Lock<Value<'gc>>]>>,
 
     /// Methods stored on this object.
     bound_methods: RefLock<Vec<Option<FunctionObject<'gc>>>>,
@@ -153,18 +153,9 @@ impl<'gc> ScriptObjectData<'gc> {
         proto: Option<Object<'gc>>,
         vtable: VTable<'gc>,
     ) -> Self {
-        let slot_table = vtable.slot_table();
-
-        // We use `iter` and `collect` rather than setting elements of a Box<[]>
-        // or pushing to a Vec for better performance
-        let slots = slot_table
-            .iter()
-            .map(|slot_info| Lock::new(slot_info.default_value))
-            .collect::<Box<_>>();
-
         ScriptObjectData {
             values: RefLock::new(Default::default()),
-            slots,
+            slots: OnceLock::new(),
             bound_methods: RefLock::new(Vec::new()),
             proto: Lock::new(proto),
             instance_class,
@@ -289,19 +280,34 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
     #[inline(always)]
     pub fn get_slot(self, id: usize) -> Value<'gc> {
-        self.0
-            .slots
-            .get(id)
-            .cloned()
-            .map(|s| s.get())
-            .expect("Slot index out of bounds")
+        match self.0.slots.get() {
+            Some(slots) => slots[id].get(),
+            None => self.0.vtable.get().slot_table()[id].default_value,
+        }
     }
 
     /// Set a slot by its index.
     pub fn set_slot(self, id: usize, value: Value<'gc>, mc: &Mutation<'gc>) {
-        let slots_write = field!(Gc::write(mc, self.0), ScriptObjectData, slots).as_deref();
+        if self.0.slots.get().is_none()
+            && is_same_value(self.0.vtable.get().slot_table()[id].default_value, value)
+        {
+            return;
+        }
+        self.slots_mut(mc)[id].unlock().set(value);
+    }
 
-        slots_write[id].unlock().set(value);
+    fn slots_mut(self, mc: &Mutation<'gc>) -> &'gc Write<[Lock<Value<'gc>>]> {
+        let slots = unlock!(Gc::write(mc, self.0), ScriptObjectData, slots).get_or_init(|| {
+            self.0
+                .vtable
+                .get()
+                .slot_table()
+                .iter()
+                .map(|slot_info| Lock::new(slot_info.default_value))
+                .collect()
+        });
+        // SAFETY: `Gc::write` above emitted the write barrier for the object holding the slots.
+        unsafe { Write::assume(&**slots) }
     }
 
     /// Retrieve a bound method from the method table.
@@ -396,6 +402,7 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         // Make sure both vtables have the same number of slots
         assert_eq!(self.vtable().slot_count(), vtable.slot_count());
 
+        self.slots_mut(mc);
         unlock!(Gc::write(mc, self.0), ScriptObjectData, vtable).set(vtable);
     }
 
@@ -498,4 +505,16 @@ pub fn get_dynamic_property<'gc>(
     }
 
     Ok(None)
+}
+
+fn is_same_value<'gc>(a: Value<'gc>, b: Value<'gc>) -> bool {
+    match (a, b) {
+        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+        (Value::Integer(a), Value::Integer(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Object(a), Value::Object(b)) => Object::ptr_eq(a, b),
+        _ => false,
+    }
 }
