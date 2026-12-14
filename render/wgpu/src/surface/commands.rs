@@ -792,71 +792,6 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         }
     }
 
-    fn footprint(&self, matrix: &Matrix, bounds: swf::Rectangle<Twips>) -> PixelRegion {
-        let mut region = PixelRegion::from(*matrix * bounds);
-        region.x_min = region.x_min.saturating_sub(1);
-        region.y_min = region.y_min.saturating_sub(1);
-        region.x_max = region.x_max.saturating_add(1);
-        region.y_max = region.y_max.saturating_add(1);
-        region.clamp(self.width, self.height);
-        region
-    }
-
-    /// Compositing a layer of `commands` changes only the pixels they land on:
-    /// layers start transparent, and blends leave what's below a transparent
-    /// pixel alone (except Alpha and Erase, which change the layer they're in).
-    fn commands_footprint(&self, commands: &CommandList) -> PixelRegion {
-        let mut union: Option<PixelRegion> = None;
-        let mut add = |region: PixelRegion| {
-            if !region.is_empty() {
-                match &mut union {
-                    Some(union) => union.union(region),
-                    None => union = Some(region),
-                }
-            }
-        };
-        for command in &commands.commands {
-            match command {
-                Command::RenderShape { shape, transform } => {
-                    add(self.footprint(&transform.matrix, as_mesh(shape).bounds))
-                }
-                Command::RenderBitmap {
-                    transform,
-                    pixel_snapping,
-                    region,
-                    ..
-                } => {
-                    let mut matrix = transform.matrix;
-                    pixel_snapping.apply(&mut matrix);
-                    matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
-                    add(self.quad_footprint(&matrix).region)
-                }
-                Command::RenderStage3D { bitmap, transform } => {
-                    let texture = &as_texture(bitmap).texture;
-                    let matrix = transform.matrix
-                        * Matrix::scale(texture.width() as f32, texture.height() as f32);
-                    add(self.quad_footprint(&matrix).region)
-                }
-                Command::DrawRect { matrix, .. } => add(self.quad_footprint(matrix).region),
-                Command::DrawLine { matrix, .. } | Command::DrawLineRect { matrix, .. } => {
-                    let mut matrix = *matrix;
-                    matrix.tx += Twips::HALF_PX;
-                    matrix.ty += Twips::HALF_PX;
-                    add(self.quad_footprint(&matrix).region)
-                }
-                Command::RenderAlphaMask {
-                    maskee_commands, ..
-                } => add(self.commands_footprint(maskee_commands)),
-                Command::Blend(commands, _) => add(self.commands_footprint(commands)),
-                Command::PushMask
-                | Command::ActivateMask
-                | Command::DeactivateMask
-                | Command::PopMask => {}
-            }
-        }
-        union.unwrap_or(PixelRegion::for_whole_size(0, 0))
-    }
-
     fn layer_rect(
         &self,
         blend_mode: &RenderBlendMode,
@@ -889,15 +824,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
     fn quad_footprint(&self, matrix: &Matrix) -> Footprint {
         Footprint {
-            region: self.footprint(
-                matrix,
-                swf::Rectangle {
-                    x_min: Twips::ZERO,
-                    y_min: Twips::ZERO,
-                    x_max: Twips::ONE_PX,
-                    y_max: Twips::ONE_PX,
-                },
-            ),
+            region: footprint(matrix, UNIT_SQUARE, self.width, self.height),
             reads_below: false,
         }
     }
@@ -1032,7 +959,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         self.add_to_current(
             transform,
             |this, matrix| Footprint {
-                region: this.footprint(matrix, bounds),
+                region: footprint(matrix, bounds, this.width, this.height),
                 reads_below: this.reads_below(blend),
             },
             PendingGeometry::Shape {
@@ -1124,7 +1051,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             return None;
         }
         let blend = DirectBlend::for_layer(blend_mode, false)?;
-        let footprint = self.commands_footprint(commands);
+        let footprint = commands_footprint(commands, self.width, self.height);
         if footprint.x_min == 0
             || footprint.y_min == 0
             || footprint.x_max >= self.width
@@ -1385,7 +1312,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         // Dual-source multiply blends each sample with its own pixels below, which changes a layer's
         // multisampled edges, so layers multiply through the parent copy like the other complex modes.
         let direct = DirectBlend::for_layer(&blend_mode, false);
-        let footprint = self.commands_footprint(&commands);
+        let footprint = commands_footprint(&commands, self.width, self.height);
         let layer_rect = self.layer_rect(&blend_mode, &commands, footprint);
         if let Some(rect) = layer_rect {
             translate_commands(
@@ -1771,4 +1698,85 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             },
         );
     }
+}
+
+const UNIT_SQUARE: swf::Rectangle<Twips> = swf::Rectangle {
+    x_min: Twips::ZERO,
+    y_min: Twips::ZERO,
+    x_max: Twips::ONE_PX,
+    y_max: Twips::ONE_PX,
+};
+
+fn footprint(
+    matrix: &Matrix,
+    bounds: swf::Rectangle<Twips>,
+    width: u32,
+    height: u32,
+) -> PixelRegion {
+    let mut region = PixelRegion::from(*matrix * bounds);
+    region.x_min = region.x_min.saturating_sub(1);
+    region.y_min = region.y_min.saturating_sub(1);
+    region.x_max = region.x_max.saturating_add(1);
+    region.y_max = region.y_max.saturating_add(1);
+    region.clamp(width, height);
+    region
+}
+
+/// Compositing a layer of `commands` changes only the pixels they land on:
+/// layers start transparent, and blends leave what's below a transparent
+/// pixel alone (except Alpha and Erase, which change the layer they're in).
+pub(crate) fn commands_footprint(commands: &CommandList, width: u32, height: u32) -> PixelRegion {
+    let quad = |matrix: &Matrix| footprint(matrix, UNIT_SQUARE, width, height);
+    let mut union: Option<PixelRegion> = None;
+    let mut add = |region: PixelRegion| {
+        if !region.is_empty() {
+            match &mut union {
+                Some(union) => union.union(region),
+                None => union = Some(region),
+            }
+        }
+    };
+    for command in &commands.commands {
+        match command {
+            Command::RenderShape { shape, transform } => add(footprint(
+                &transform.matrix,
+                as_mesh(shape).bounds,
+                width,
+                height,
+            )),
+            Command::RenderBitmap {
+                transform,
+                pixel_snapping,
+                region,
+                ..
+            } => {
+                let mut matrix = transform.matrix;
+                pixel_snapping.apply(&mut matrix);
+                matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
+                add(quad(&matrix))
+            }
+            Command::RenderStage3D { bitmap, transform } => {
+                let texture = &as_texture(bitmap).texture;
+                let matrix = transform.matrix
+                    * Matrix::scale(texture.width() as f32, texture.height() as f32);
+                add(quad(&matrix))
+            }
+            Command::DrawRect { matrix, .. } => add(quad(matrix)),
+            Command::DrawLine { matrix, .. } | Command::DrawLineRect { matrix, .. } => {
+                let mut matrix = *matrix;
+                matrix.tx += Twips::HALF_PX;
+                matrix.ty += Twips::HALF_PX;
+                add(quad(&matrix))
+            }
+            Command::RenderAlphaMask {
+                maskee_commands, ..
+            } => add(commands_footprint(maskee_commands, width, height)),
+            Command::Blend(commands, _) => add(commands_footprint(commands, width, height)),
+            Command::PushMask
+            | Command::ActivateMask
+            | Command::DeactivateMask
+            | Command::PopMask => {}
+        }
+    }
+    union.unwrap_or(PixelRegion::for_whole_size(0, 0))
 }

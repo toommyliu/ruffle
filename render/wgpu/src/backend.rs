@@ -7,7 +7,7 @@ use crate::mesh_arena::BufferArena;
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
 use crate::surface::buffers::ChunkBuffers;
 use crate::surface::target::CommandTarget;
-use crate::surface::{LayerRef, Surface};
+use crate::surface::{LayerRef, Surface, commands_footprint};
 use crate::target::{MaybeOwnedBuffer, TextureTarget};
 use crate::target::{RenderTargetFrame, TextureBufferInfo};
 use crate::utils::{BufferDimensions, run_copy_pipeline};
@@ -766,7 +766,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
     fn draw_cache_atlas_page(&mut self, mut page: Vec<(BitmapCacheEntry, (u32, u32))>) {
         let mut commands = CommandList::new();
+        let mut contents = FnvHashMap::default();
         for (entry, (x, y)) in &mut page {
+            let texture = &as_texture(&entry.handle).texture;
+            contents.insert(
+                (*x, *y),
+                commands_footprint(&entry.commands, texture.width(), texture.height()),
+            );
             offset_commands(
                 &mut entry.commands,
                 swf::Twips::from_pixels_i32(*x as i32),
@@ -821,6 +827,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     filter,
                     factor: blur.in_place_reduction(filter),
                     grow: true,
+                    content: contents[point],
                 },
                 _ => unreachable!("Only blurred entries"),
             })
@@ -833,6 +840,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                         filter,
                         factor: blur.in_place_reduction(filter),
                         grow: false,
+                        content: contents[point],
                     }),
             );
         let (single, double): (Vec<_>, Vec<_>) =

@@ -7,6 +7,7 @@ use crate::filters::{FilterSource, FilterVertex, VERTEX_BUFFERS_DESCRIPTION_FILT
 use crate::surface::target::CommandTarget;
 use crate::utils::SampleCountMap;
 use bytemuck::{Pod, Zeroable};
+use ruffle_render::bitmap::PixelRegion;
 use std::sync::OnceLock;
 use swf::{BlurFilter as BlurFilterArgs, Fixed16};
 use wgpu::{BufferSlice, CommandEncoder, RenderPipeline, TextureView};
@@ -200,6 +201,8 @@ pub struct InPlaceBlur<'a> {
     pub factor: (u32, u32),
     /// Whether its last pass scales the result back up to the part's size.
     pub grow: bool,
+    /// Pixels of the part outside this region, relative to its point, are transparent.
+    pub content: PixelRegion,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -384,6 +387,7 @@ impl BlurFilter {
                 filter,
                 factor,
                 grow: true,
+                content: PixelRegion::for_whole_size(source.size.0, source.size.1),
             }],
             None,
         );
@@ -732,6 +736,12 @@ impl BlurFilter {
                 0.0,
                 1.0,
             );
+            render_pass.set_scissor_rect(
+                source.point.0,
+                source.point.1,
+                source.size.0,
+                source.size.1,
+            );
             render_pass.set_bind_group(
                 1,
                 &prepared.args,
@@ -798,8 +808,14 @@ impl BlurFilter {
         let mut uniforms = vec![0; stride * steps * blurs.len()];
         let mut resample_uniforms = vec![0; resample_stride * 2 * blurs.len()];
         let mut vertices = Vec::with_capacity(blurs.len() * 3);
+        let mut scissors = vec![PixelRegion::for_whole_size(0, 0); steps * blurs.len()];
         for (i, blur) in blurs.iter().enumerate() {
-            let InPlaceBlur { source, factor, .. } = *blur;
+            let InPlaceBlur {
+                source,
+                factor,
+                content,
+                ..
+            } = *blur;
             let filter = reduced(blur.filter, factor);
             let kernels = [
                 Kernel::new(filter.blur_x.to_f32()).expect("Blurs horizontally"),
@@ -810,9 +826,45 @@ impl BlurFilter {
                 size: small,
                 ..source
             };
+            let mut reach = PixelRegion {
+                x_min: content.x_min / factor.0,
+                y_min: content.y_min / factor.1,
+                x_max: content.x_max.div_ceil(factor.0),
+                y_max: content.y_max.div_ceil(factor.1),
+            };
             for step in 0..blur.steps() {
                 let kernel = &kernels[step % 2];
                 let [x, y] = direction(step);
+                let taps = kernel.m as u32 + 2;
+                if step.is_multiple_of(2) {
+                    reach.x_min = reach.x_min.saturating_sub(taps);
+                    reach.x_max = reach.x_max.saturating_add(taps);
+                } else {
+                    reach.y_min = reach.y_min.saturating_sub(taps);
+                    reach.y_max = reach.y_max.saturating_add(taps);
+                }
+                let mut scissor = if blur.resampling(step) == Some(Resampling::Grow) {
+                    PixelRegion {
+                        x_min: reach.x_min.saturating_sub(1).saturating_mul(factor.0),
+                        y_min: reach.y_min.saturating_sub(1).saturating_mul(factor.1),
+                        x_max: reach.x_max.saturating_add(1).saturating_mul(factor.0),
+                        y_max: reach.y_max.saturating_add(1).saturating_mul(factor.1),
+                    }
+                } else {
+                    reach
+                };
+                let (scissor_width, scissor_height) = match blur.resampling(step) {
+                    Some(Resampling::Grow) => source.size,
+                    _ => small,
+                };
+                scissor.clamp(scissor_width, scissor_height);
+                if let Some(earlier) = step.checked_sub(2) {
+                    let earlier = scissors[earlier * blurs.len() + i];
+                    if !earlier.is_empty() {
+                        scissor.union(earlier);
+                    }
+                }
+                scissors[step * blurs.len() + i] = scissor;
                 let Some(resampling) = blur.resampling(step) else {
                     let uniform = BlurUniform {
                         direction: [x, y],
@@ -928,9 +980,16 @@ impl BlurFilter {
             render_pass.set_bind_group(0, &textures, &[]);
             let mut pipeline = None;
             for (i, blur) in blurs.iter().enumerate() {
-                if step >= blur.steps() {
+                let scissor = scissors[step * blurs.len() + i];
+                if step >= blur.steps() || scissor.is_empty() {
                     continue;
                 }
+                render_pass.set_scissor_rect(
+                    blur.source.point.0 + scissor.x_min,
+                    blur.source.point.1 + scissor.y_min,
+                    scissor.width(),
+                    scissor.height(),
+                );
                 let resample = blur.resampling(step);
                 let (viewport, set) = match resample {
                     Some(Resampling::Grow) => (blur.source.size, 2),

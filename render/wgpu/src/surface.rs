@@ -25,6 +25,7 @@ use target::CommandTarget;
 use tracing::instrument;
 use wgpu_profiler::Scope;
 
+pub(crate) use crate::surface::commands::commands_footprint;
 pub use crate::surface::commands::{ChunkLists, DrawBatch, LayerRef};
 
 #[derive(Debug)]
