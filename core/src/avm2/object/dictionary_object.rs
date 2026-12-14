@@ -72,8 +72,7 @@ impl<'gc> DictionaryObject<'gc> {
     pub fn get_property_by_object(self, name: Object<'gc>) -> Value<'gc> {
         self.base()
             .values()
-            .get(&DynamicKey::Object(name))
-            .map(|v| v.value)
+            .and_then(|values| values.get(&DynamicKey::Object(name)).map(|v| v.value))
             .unwrap_or(Value::Undefined)
     }
 
@@ -106,11 +105,13 @@ impl<'gc> DictionaryObject<'gc> {
 
     /// Delete a value from the dictionary's object space.
     pub fn delete_property_by_object(self, name: Object<'gc>, mc: &Mutation<'gc>) {
-        self.base().values_mut(mc).remove(&DynamicKey::Object(name));
+        self.base().remove_value(mc, &DynamicKey::Object(name));
     }
 
     pub fn has_property_by_object(self, name: Object<'gc>) -> bool {
-        self.base().values().contains_key(&DynamicKey::Object(name))
+        self.base()
+            .values()
+            .is_some_and(|values| values.contains_key(&DynamicKey::Object(name)))
     }
 }
 
@@ -140,10 +141,12 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
         let base = self.base();
         loop {
             let index = base.get_next_enumerant(last_index);
-            let dying = matches!(
-                base.values().key_at(index as usize),
-                Some(DynamicKey::WeakObject(key)) if key.upgrade(activation.gc()).is_none()
-            );
+            let dying = base.values().is_some_and(|values| {
+                matches!(
+                    values.key_at(index as usize),
+                    Some(DynamicKey::WeakObject(key)) if key.upgrade(activation.gc()).is_none()
+                )
+            });
             if index == 0 || !dying {
                 return Ok(index);
             }
@@ -156,10 +159,10 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
         index: u32,
         _activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        Ok(*self
+        Ok(self
             .base()
             .values()
-            .value_at(index as usize)
-            .unwrap_or(&Value::Undefined))
+            .and_then(|values| values.value_at(index as usize).copied())
+            .unwrap_or(Value::Undefined))
     }
 }

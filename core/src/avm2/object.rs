@@ -290,10 +290,9 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
         // See the comment in script_object::get_dynamic_property
         let key = maybe_int_property(local_name);
 
-        let base = self.base();
-        let values = base.values();
-        let value = values.get(&key);
-        value.map(|v| v.value)
+        self.base()
+            .values()
+            .and_then(|values| values.get(&key).map(|v| v.value))
     }
 
     /// Purely an optimization for "array-like" access. This should return
@@ -407,7 +406,7 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
         assert!(!base.is_sealed());
 
         let key = maybe_int_property(name);
-        base.values_mut(mc).remove(&key);
+        base.remove_value(mc, &key);
     }
 
     /// Retrieve a slot by its index.

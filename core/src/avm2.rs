@@ -460,7 +460,7 @@ impl<'gc> Avm2<'gc> {
                 resurrected |= DictionaryObject(dictionary)
                     .base()
                     .values()
-                    .resurrect_weak_values(fc);
+                    .is_some_and(|values| values.resurrect_weak_values(fc));
             }
         }
         resurrected
