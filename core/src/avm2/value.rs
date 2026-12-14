@@ -1753,7 +1753,7 @@ impl<'gc> Value<'gc> {
         let type_proto = if let Some(class_object) = class_or_function_object.as_class_object() {
             Some(class_object.prototype())
         } else if let Some(function_object) = class_or_function_object.as_function_object() {
-            function_object.prototype()
+            function_object.prototype(activation.context)
         } else {
             panic!("Object must be either ClassObject or FunctionObject")
         };
