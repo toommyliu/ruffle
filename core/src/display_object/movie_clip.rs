@@ -1508,7 +1508,7 @@ impl<'gc> MovieClip<'gc> {
         // an invalid state.
         let remove_actions = self.unqueue_filtered(|q| q.unqueue_remove());
 
-        for (_, tag) in remove_actions {
+        for tag in remove_actions {
             let mut reader = data.read_from(tag.tag_start);
             let version = match tag.tag_type {
                 QueuedTagAction::Remove(v) => v,
@@ -2412,26 +2412,16 @@ impl<'gc> MovieClip<'gc> {
     fn unqueue_filtered(
         self,
         mut filter: impl FnMut(&mut QueuedTagList) -> Option<QueuedTag>,
-    ) -> Vec<(Depth, QueuedTag)> {
-        use std::collections::hash_map::Entry;
-
-        let mut queued_tags = self.0.queued_tags.borrow_mut();
-        let mut unqueued: Vec<_> = queued_tags
-            .iter_mut()
-            .filter_map(|(d, q)| filter(q).map(|q| (*d, q)))
-            .collect();
-
-        unqueued.sort_by_key(|(_, t)| t.tag_start);
-
-        for (depth, _tag) in unqueued.iter() {
-            match queued_tags.entry(*depth) {
-                Entry::Occupied(e) if matches!(e.get(), QueuedTagList::None) => {
-                    e.remove();
-                }
-                _ => (),
-            }
-        }
-
+    ) -> SmallVec<[QueuedTag; 4]> {
+        let mut unqueued = SmallVec::new();
+        self.0.queued_tags.borrow_mut().retain(|_, queue| {
+            let Some(tag) = filter(queue) else {
+                return true;
+            };
+            unqueued.push(tag);
+            !matches!(queue, QueuedTagList::None)
+        });
+        unqueued.sort_by_key(|tag: &QueuedTag| tag.tag_start);
         unqueued
     }
 
@@ -2662,7 +2652,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             let data = self.0.shared.get().swf.clone();
             let place_actions = self.unqueue_filtered(|q| q.unqueue_add());
 
-            for (_, tag) in place_actions {
+            for tag in place_actions {
                 let mut reader = data.read_from(tag.tag_start);
                 let version = match tag.tag_type {
                     QueuedTagAction::Place(v) => v,
