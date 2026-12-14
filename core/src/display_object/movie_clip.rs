@@ -2663,6 +2663,23 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                     tracing::error!("Error running queued tag: {:?}, got {}", tag.tag_type, e);
                 }
             }
+
+            let preloaded = self
+                .0
+                .shared
+                .get()
+                .preload_progress
+                .next_preload_chunk
+                .get()
+                == u64::MAX;
+            let mut queued_tags = self.0.queued_tags.borrow_mut();
+            if preloaded
+                && self.frames_loaded() <= 1
+                && queued_tags.is_empty()
+                && queued_tags.capacity() > 0
+            {
+                *queued_tags = FnvHashMap::default();
+            }
         }
 
         let has_own_work = self.movie().is_action_script_3()
