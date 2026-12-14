@@ -27,7 +27,7 @@ use std::collections::HashMap;
 #[collect(no_drop)]
 pub struct PropertyMap<'gc, V>(HashMap<AvmString<'gc>, Bucket<'gc, V>, FnvBuildHasher>);
 
-type Bucket<'gc, V> = SmallVec<[(Namespace<'gc>, V); 2]>;
+type Bucket<'gc, V> = SmallVec<[(Namespace<'gc>, V); 1]>;
 
 fn get_in<'a, 'gc, V>(bucket: Option<&'a Bucket<'gc, V>>, name: QName<'gc>) -> Option<&'a V> {
     bucket?
