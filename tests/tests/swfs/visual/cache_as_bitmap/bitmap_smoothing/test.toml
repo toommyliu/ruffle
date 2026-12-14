@@ -1,0 +1,12 @@
+num_frames = 2
+
+[image_comparisons.nearest]
+tolerance = 0
+trigger = "fs_command"
+
+[image_comparisons.smoothed]
+tolerance = 2
+trigger = "fs_command"
+
+[player_options]
+with_renderer = { optional = false, quality = "high" }
