@@ -184,6 +184,14 @@ struct ResampleUniform {
     uv_bounds: [f32; 4],
 }
 
+pub struct SinglePassBlurs<'a> {
+    blurs: &'a [(FilterSource<'a>, &'a BlurFilterArgs)],
+    textures: wgpu::BindGroup,
+    args: wgpu::BindGroup,
+    uniforms_offset: u64,
+    stride: usize,
+}
+
 /// A part of a texture for `BlurFilter::apply_two_pass_in_place` to blur.
 pub struct InPlaceBlur<'a> {
     pub source: FilterSource<'a>,
@@ -377,6 +385,7 @@ impl BlurFilter {
                 factor,
                 grow: true,
             }],
+            None,
         );
         Some(target)
     }
@@ -641,19 +650,13 @@ impl BlurFilter {
         single_pass_kernels(filter).is_some()
     }
 
-    /// Blurs parts of one texture, each with a filter that `is_single_pass`,
-    /// into the same places in `target`, in one render pass.
-    pub fn apply_single_pass_in_place(
+    pub fn prepare_single_pass_in_place<'a>(
         &self,
         descriptors: &Descriptors,
-        draw_encoder: &mut wgpu::CommandEncoder,
         uploads: &mut FrameUploads,
-        target: &CommandTarget,
-        blurs: &[(FilterSource, &BlurFilterArgs)],
-    ) {
-        let Some((first, _)) = blurs.first() else {
-            return;
-        };
+        blurs: &'a [(FilterSource<'a>, &'a BlurFilterArgs)],
+    ) -> Option<SinglePassBlurs<'a>> {
+        let (first, _) = blurs.first()?;
         let size = std::mem::size_of::<Blur2dUniform>();
         let stride =
             size.next_multiple_of(descriptors.limits.min_uniform_buffer_offset_alignment as usize);
@@ -673,14 +676,41 @@ impl BlurFilter {
             None,
         );
         let args = self.layout_2d.bind(uploads, &descriptors.device, &uniforms);
+        Some(SinglePassBlurs {
+            blurs,
+            textures,
+            args,
+            uniforms_offset,
+            stride,
+        })
+    }
 
+    /// Blurs parts of one texture, each with a filter that `is_single_pass`,
+    /// into the same places in `target`, in one render pass.
+    pub fn apply_single_pass_in_place(
+        &self,
+        descriptors: &Descriptors,
+        draw_encoder: &mut wgpu::CommandEncoder,
+        target: &CommandTarget,
+        blurs: &SinglePassBlurs,
+    ) {
         crate::backend::count_render_pass(crate::stats::PassKind::Filter);
         let mut render_pass = draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: create_debug_label!("Single pass blur filters").as_deref(),
             color_attachments: &[target.color_attachments()],
             ..Default::default()
         });
-        render_pass.set_pipeline(self.pipeline_2d(descriptors, first.texture.sample_count()));
+        self.draw_single_pass(descriptors, &mut render_pass, blurs);
+    }
+
+    fn draw_single_pass(
+        &self,
+        descriptors: &Descriptors,
+        render_pass: &mut wgpu::RenderPass,
+        prepared: &SinglePassBlurs,
+    ) {
+        let sample_count = prepared.blurs[0].0.texture.sample_count();
+        render_pass.set_pipeline(self.pipeline_2d(descriptors, sample_count));
         render_pass.set_vertex_buffer(
             0,
             descriptors
@@ -692,8 +722,8 @@ impl BlurFilter {
             descriptors.quad.index_buffer.slice(..),
             wgpu::IndexFormat::Uint32,
         );
-        render_pass.set_bind_group(0, &textures, &[]);
-        for (i, (source, _)) in blurs.iter().enumerate() {
+        render_pass.set_bind_group(0, &prepared.textures, &[]);
+        for (i, (source, _)) in prepared.blurs.iter().enumerate() {
             render_pass.set_viewport(
                 source.point.0 as f32,
                 source.point.1 as f32,
@@ -702,7 +732,11 @@ impl BlurFilter {
                 0.0,
                 1.0,
             );
-            render_pass.set_bind_group(1, &args, &[uniforms_offset as u32 + (i * stride) as u32]);
+            render_pass.set_bind_group(
+                1,
+                &prepared.args,
+                &[prepared.uniforms_offset as u32 + (i * prepared.stride) as u32],
+            );
             render_pass.draw_indexed(0..6, 0, 0..1);
         }
     }
@@ -737,6 +771,7 @@ impl BlurFilter {
         uploads: &mut FrameUploads,
         targets: [&CommandTarget; 2],
         blurs: &[InPlaceBlur],
+        single_pass: Option<&SinglePassBlurs>,
     ) {
         let Some(first) = blurs.first() else {
             return;
@@ -947,6 +982,11 @@ impl BlurFilter {
                     );
                     render_pass.draw_indexed(0..6, 0, 0..1);
                 }
+            }
+            if step + 1 == steps
+                && let Some(single_pass) = single_pass
+            {
+                self.draw_single_pass(descriptors, &mut render_pass, single_pass);
             }
         }
     }

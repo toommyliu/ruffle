@@ -857,6 +857,11 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             )
         };
         let blur_target = new_target(self);
+        let single_pass = blur.prepare_single_pass_in_place(
+            &descriptors,
+            &mut self.active_frame.uploads,
+            &single,
+        );
         if !double.is_empty() {
             let steps = new_target(self);
             blur.apply_two_pass_in_place(
@@ -867,17 +872,16 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 &mut self.active_frame.uploads,
                 [&steps, &blur_target],
                 &double,
+                single_pass.as_ref(),
             );
-        }
-        if !single.is_empty() {
-            self.descriptors.filters.blur.apply_single_pass_in_place(
-                &self.descriptors,
+        } else if let Some(single_pass) = &single_pass {
+            blur.apply_single_pass_in_place(
+                &descriptors,
                 &mut self
                     .profiler
                     .scope("Blur CAB atlas", &mut self.active_frame.command_encoder),
-                &mut self.active_frame.uploads,
                 &blur_target,
-                &single,
+                single_pass,
             );
         }
         self.copy_parts(blur_target.color_texture(), &blurred);
