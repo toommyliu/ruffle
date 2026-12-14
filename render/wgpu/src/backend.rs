@@ -728,7 +728,20 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
     fn draw_cache_atlas(&mut self, atlas: CacheAtlas) {
         let mut entries = atlas.entries;
-        entries.sort_by_key(|entry| std::cmp::Reverse(as_texture(&entry.handle).texture.height()));
+        let blur = &self.descriptors.filters.blur;
+        entries.sort_by_cached_key(|entry| {
+            let passes = match entry.filters.as_slice() {
+                [Filter::BlurFilter(filter)] => Some(filter.clone()),
+                [Filter::GlowFilter(filter)] => Some(filter.inner_blur_filter()),
+                _ => None,
+            }
+            .filter(|filter| blur.is_two_pass(filter))
+            .map_or(0, |filter| filter.num_passes());
+            (
+                std::cmp::Reverse(passes),
+                std::cmp::Reverse(as_texture(&entry.handle).texture.height()),
+            )
+        });
         let mut page = Vec::new();
         let (mut x, mut y, mut shelf) = (0, 0, 0);
         for entry in entries {
