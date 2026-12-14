@@ -312,6 +312,8 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
 
 const MAX_FILTER_GROUPS: usize = 4096;
 
+const MAX_PENDING_BYTES: u64 = 64 * 1024;
+
 /// Uniforms and vertices needed only by the frame being recorded, written
 /// through a staging belt at increasing offsets of one buffer. wgpu's WebGPU
 /// backend doesn't destroy a dropped buffer, so a buffer made for each of them
@@ -323,6 +325,8 @@ pub struct FrameUploads {
     encoder: Option<wgpu::CommandEncoder>,
     buffer: wgpu::Buffer,
     used: u64,
+    pending: Vec<u8>,
+    pending_start: u64,
     retired: Vec<wgpu::Buffer>,
     filter_groups: FnvHashMap<FilterGroupKey, wgpu::BindGroup>,
     last_filter_groups: FnvHashMap<FilterGroupKey, wgpu::BindGroup>,
@@ -350,6 +354,8 @@ impl FrameUploads {
             belt: wgpu::util::StagingBelt::new(device.clone(), 65536),
             encoder: None,
             used: 0,
+            pending: Vec::new(),
+            pending_start: 0,
             retired: Vec::new(),
             filter_groups: FnvHashMap::default(),
             last_filter_groups: FnvHashMap::default(),
@@ -385,6 +391,7 @@ impl FrameUploads {
     ) -> (wgpu::Buffer, u64) {
         let mut offset = self.used.next_multiple_of(alignment);
         if offset + binding_size > self.buffer.size() {
+            self.flush_pending(device);
             let size = (self.buffer.size() * 2)
                 .max(binding_size.next_power_of_two())
                 .min(device.limits().max_buffer_size)
@@ -394,16 +401,44 @@ impl FrameUploads {
                 .push(std::mem::replace(&mut self.buffer, grown));
             offset = 0;
         }
-        if let Some(size) = wgpu::BufferSize::new(data.len() as u64) {
-            let encoder = self
-                .encoder
-                .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
-            self.belt
-                .write_buffer(encoder, &self.buffer, offset, size)
-                .copy_from_slice(data);
-            self.used = offset + size.get();
+        if data.is_empty() {
+            return (self.buffer.clone(), offset);
         }
+        let end = offset + data.len() as u64;
+        if data.len() as u64 > MAX_PENDING_BYTES {
+            self.flush_pending(device);
+            self.copy(device, offset, data);
+        } else {
+            if self.pending.is_empty() || end - self.pending_start > MAX_PENDING_BYTES {
+                self.flush_pending(device);
+                self.pending_start = offset;
+            }
+            self.pending
+                .resize((offset - self.pending_start) as usize, 0);
+            self.pending.extend_from_slice(data);
+        }
+        self.used = end;
         (self.buffer.clone(), offset)
+    }
+
+    fn copy(&mut self, device: &wgpu::Device, offset: u64, data: &[u8]) {
+        let Some(size) = wgpu::BufferSize::new(data.len() as u64) else {
+            return;
+        };
+        let encoder = self
+            .encoder
+            .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
+        self.belt
+            .write_buffer(encoder, &self.buffer, offset, size)
+            .copy_from_slice(data);
+    }
+
+    fn flush_pending(&mut self, device: &wgpu::Device) {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.resize(pending.len().next_multiple_of(4), 0);
+        self.copy(device, self.pending_start, &pending);
+        pending.clear();
+        self.pending = pending;
     }
 
     pub fn uniform(&mut self, descriptors: &Descriptors, data: &[u8]) -> UploadedRange {
@@ -520,6 +555,7 @@ impl FrameUploads {
         device: &wgpu::Device,
         draws: &mut wgpu::CommandEncoder,
     ) -> impl Iterator<Item = wgpu::CommandBuffer> + use<> {
+        self.flush_pending(device);
         self.belt.finish();
         let copies = self.encoder.take().map(wgpu::CommandEncoder::finish);
         let draws = std::mem::replace(draws, device.create_command_encoder(&Default::default()));
