@@ -159,19 +159,46 @@ impl BitmapCache {
     fn is_dirty(
         &self,
         other: &Matrix,
+        bounds: &Rectangle<Twips>,
+        exact: bool,
         source_width: u32,
         source_height: u32,
         region: Rectangle<i32>,
     ) -> bool {
-        self.matrix_a != other.a
-            || self.matrix_b != other.b
-            || self.matrix_c != other.c
-            || self.matrix_d != other.d
+        let same_matrix = self.matrix_a == other.a
+            && self.matrix_b == other.b
+            && self.matrix_c == other.c
+            && self.matrix_d == other.d;
+        !(same_matrix || !exact && self.drawn_within_slack(other, bounds))
             || self.source_width != source_width
             || self.source_height != source_height
             || self.draw_offset != Point::new(region.x_min, region.y_min)
             || self.texture.value.borrow().as_ref().is_none_or(|bitmap| {
                 (bitmap.width, bitmap.height) != (region.width() as u32, region.height() as u32)
+            })
+    }
+
+    fn drawn_within_slack(&self, matrix: &Matrix, bounds: &Rectangle<Twips>) -> bool {
+        const SLACK_PIXELS: f64 = 0.25;
+        let [a, b, c, d] = [matrix.a, matrix.b, matrix.c, matrix.d].map(f64::from);
+        let det = a * d - b * c;
+        if self.matrix_a.is_nan() || det == 0.0 {
+            return false;
+        }
+        let [da, db, dc, dd] =
+            [self.matrix_a, self.matrix_b, self.matrix_c, self.matrix_d].map(f64::from);
+        let tx = matrix.tx.to_pixels();
+        let ty = matrix.ty.to_pixels();
+        let xs = [bounds.x_min.to_pixels() - tx, bounds.x_max.to_pixels() - tx];
+        let ys = [bounds.y_min.to_pixels() - ty, bounds.y_max.to_pixels() - ty];
+        xs.into_iter()
+            .flat_map(|x| ys.map(|y| (x, y)))
+            .all(|(x, y)| {
+                let local_x = (d * x - c * y) / det;
+                let local_y = (a * y - b * x) / det;
+                let drawn_x = da * local_x + dc * local_y;
+                let drawn_y = db * local_x + dd * local_y;
+                (drawn_x - x).hypot(drawn_y - y) <= SLACK_PIXELS
             })
     }
 
@@ -1429,8 +1456,14 @@ pub fn render_base<'gc>(
                         if cache.requires_full_target {
                             filter_rect = full;
                         }
-                        let dirty =
-                            cache.is_dirty(&base_transform.matrix, width, height, filter_rect);
+                        let dirty = cache.is_dirty(
+                            &base_transform.matrix,
+                            &bounds,
+                            scale9.is_some(),
+                            width,
+                            height,
+                            filter_rect,
+                        );
                         if filter_rect != full {
                             crop = swf::PointDelta::new(
                                 Twips::from_pixels_i32(filter_rect.x_min - full.x_min),
