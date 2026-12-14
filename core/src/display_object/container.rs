@@ -18,11 +18,11 @@ use crate::tag_utils::SwfMovie;
 use gc_arena::{Collect, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
 use ruffle_render::commands::CommandHandler;
+use smallvec::SmallVec;
 use std::cell::{Ref, RefMut};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeBounds;
 use std::rc::Rc;
 
 /// Dispatch the `removedFromStage` event on a child and all of it's
@@ -663,7 +663,7 @@ pub struct ChildContainer<'gc> {
     /// In AVM1, the depth and render lists are identical; AS1/2 code interacts
     /// exclusively with the depth list. However, AS3 instead references clips
     /// by render list indexes and does not manipulate the depth list.
-    depth_list: BTreeMap<Depth, DisplayObject<'gc>>,
+    depth_list: DepthList<'gc>,
 
     /// Does this container have any AVM1 objects that are pending removal
     ///
@@ -684,11 +684,61 @@ pub struct ChildContainer<'gc> {
     tab_children: bool,
 }
 
+#[derive(Clone, Collect, Default)]
+#[collect(no_drop)]
+struct DepthList<'gc>(SmallVec<[(Depth, DisplayObject<'gc>); 1]>);
+
+impl<'gc> DepthList<'gc> {
+    fn position(&self, depth: Depth) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&depth, |(depth, _)| *depth)
+    }
+
+    fn get(&self, depth: Depth) -> Option<DisplayObject<'gc>> {
+        self.position(depth).ok().map(|index| self.0[index].1)
+    }
+
+    fn insert(&mut self, depth: Depth, child: DisplayObject<'gc>) -> Option<DisplayObject<'gc>> {
+        match self.position(depth) {
+            Ok(index) => Some(std::mem::replace(&mut self.0[index].1, child)),
+            Err(index) => {
+                self.0.insert(index, (depth, child));
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, depth: Depth) -> Option<DisplayObject<'gc>> {
+        self.position(depth)
+            .ok()
+            .map(|index| self.0.remove(index).1)
+    }
+
+    fn highest(&self) -> Option<Depth> {
+        self.0.last().map(|(depth, _)| *depth)
+    }
+
+    fn above(&self, depth: Depth) -> Option<DisplayObject<'gc>> {
+        let index = self
+            .position(depth)
+            .map_or_else(|index| index, |index| index + 1);
+        self.0.get(index).map(|(_, child)| *child)
+    }
+
+    fn below(&self, depth: Depth) -> Option<DisplayObject<'gc>> {
+        let index = self.position(depth).unwrap_or_else(|index| index);
+        index.checked_sub(1).map(|index| self.0[index].1)
+    }
+
+    fn children(&self) -> impl Iterator<Item = DisplayObject<'gc>> + '_ {
+        self.0.iter().map(|(_, child)| *child)
+    }
+}
+
 impl<'gc> ChildContainer<'gc> {
     pub fn new(movie: &SwfMovie) -> Self {
         Self {
             render_list: Rc::new(Vec::new()),
-            depth_list: BTreeMap::new(),
+            depth_list: DepthList::default(),
             has_pending_removals: false,
             mouse_children: true,
             is_action_script_3: movie.is_action_script_3(),
@@ -714,9 +764,9 @@ impl<'gc> ChildContainer<'gc> {
     /// This returns `true` if the child was successfully removed, and `false`
     /// if no list alterations were made.
     fn remove_child_from_depth_list(&mut self, child: DisplayObject<'gc>) -> bool {
-        if let Some(other_child) = self.depth_list.get(&child.depth()) {
-            DisplayObject::ptr_eq(*other_child, child)
-                && self.depth_list.remove(&child.depth()).is_some()
+        if let Some(other_child) = self.depth_list.get(child.depth()) {
+            DisplayObject::ptr_eq(other_child, child)
+                && self.depth_list.remove(child.depth()).is_some()
         } else {
             false
         }
@@ -839,13 +889,7 @@ impl<'gc> ChildContainer<'gc> {
                 None
             }
         } else {
-            let above = self
-                .depth_list
-                .range((Bound::Excluded(depth), Bound::Unbounded))
-                .map(|(_, v)| *v)
-                .next();
-
-            if let Some(above_child) = above {
+            if let Some(above_child) = self.depth_list.above(depth) {
                 if let Some(position) = self
                     .render_list
                     .iter()
@@ -865,7 +909,7 @@ impl<'gc> ChildContainer<'gc> {
 
     /// Returns the highest depth among children.
     fn highest_depth(&self) -> Depth {
-        self.depth_list.keys().next_back().copied().unwrap_or(0)
+        self.depth_list.highest().unwrap_or(0)
     }
 
     /// Determine if the render list is empty.
@@ -875,12 +919,12 @@ impl<'gc> ChildContainer<'gc> {
 
     /// Get a child at a given depth.
     fn get_depth(&self, depth: Depth) -> Option<DisplayObject<'gc>> {
-        self.depth_list.get(&depth).copied()
+        self.depth_list.get(depth)
     }
 
     /// Checks if there's a child at a given depth.
     fn has_depth(&self, depth: Depth) -> bool {
-        self.depth_list.contains_key(&depth)
+        self.depth_list.get(depth).is_some()
     }
 
     /// Get a child by it's instance/timeline name.
@@ -918,10 +962,7 @@ impl<'gc> ChildContainer<'gc> {
             InstanceName::Unassigned => false,
         };
         if self.has_pending_removals {
-            self.depth_list
-                .values()
-                .copied()
-                .find(|child| matches(*child))
+            self.depth_list.children().find(|child| matches(*child))
         } else {
             self.render_list
                 .iter()
@@ -1062,7 +1103,7 @@ impl<'gc> ChildContainer<'gc> {
                 }
             }
         } else {
-            self.depth_list.remove(&prev_depth);
+            self.depth_list.remove(prev_depth);
 
             if let Some(old_position) = self
                 .render_list
@@ -1072,11 +1113,11 @@ impl<'gc> ChildContainer<'gc> {
                 self.render_list_mut().remove(old_position);
             }
 
-            if let Some((_, below_child)) = self.depth_list.range(..depth).next_back() {
+            if let Some(below_child) = self.depth_list.below(depth) {
                 let new_position = self
                     .render_list
                     .iter()
-                    .position(|x| DisplayObject::ptr_eq(*x, *below_child))
+                    .position(|x| DisplayObject::ptr_eq(*x, below_child))
                     .map(|pos| pos + 1)
                     .unwrap_or_else(|| {
                         tracing::error!(
@@ -1098,7 +1139,7 @@ impl<'gc> ChildContainer<'gc> {
 
     /// Check for pending removals and update the pending removals flag
     pub fn update_pending_removals(&mut self) {
-        self.has_pending_removals = self.depth_list.values().any(|c| c.avm1_pending_removal());
+        self.has_pending_removals = self.depth_list.children().any(|c| c.avm1_pending_removal());
     }
 
     /// Set the pending_removals flag
