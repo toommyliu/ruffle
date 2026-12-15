@@ -231,10 +231,28 @@ impl std::ops::Mul<Rectangle<Twips>> for Matrix {
             return Default::default();
         }
 
-        let p0 = self * Point::new(rhs.x_min, rhs.y_min);
-        let p1 = self * Point::new(rhs.x_min, rhs.y_max);
-        let p2 = self * Point::new(rhs.x_max, rhs.y_min);
-        let p3 = self * Point::new(rhs.x_max, rhs.y_max);
+        let (x0, x1) = (rhs.x_min.get() as f32, rhs.x_max.get() as f32);
+        let (y0, y1) = (rhs.y_min.get() as f32, rhs.y_max.get() as f32);
+        let x = extent(self.a * x0, self.a * x1, self.c * y0, self.c * y1, self.tx);
+        let y = extent(self.b * x0, self.b * x1, self.d * y0, self.d * y1, self.ty);
+        match (x, y) {
+            (Some((x_min, x_max)), Some((y_min, y_max))) => Rectangle {
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+            },
+            _ => self.bound_corners(rhs),
+        }
+    }
+}
+
+impl Matrix {
+    fn bound_corners(self, rect: Rectangle<Twips>) -> Rectangle<Twips> {
+        let p0 = self * Point::new(rect.x_min, rect.y_min);
+        let p1 = self * Point::new(rect.x_min, rect.y_max);
+        let p2 = self * Point::new(rect.x_max, rect.y_min);
+        let p3 = self * Point::new(rect.x_max, rect.y_max);
         Rectangle {
             x_min: p0.x.min(p1.x).min(p2.x).min(p3.x),
             x_max: p0.x.max(p1.x).max(p2.x).max(p3.x),
@@ -242,6 +260,20 @@ impl std::ops::Mul<Rectangle<Twips>> for Matrix {
             y_max: p0.y.max(p1.y).max(p2.y).max(p3.y),
         }
     }
+}
+
+/// The least and greatest `round_to_i32(p + q) + offset` over `p` in `{p0, p1}` and `q` in
+/// `{q0, q1}`. Rounding and the offset keep the order of the four sums only while every sum is
+/// finite and below 2^31 and no addition wraps; `None` otherwise.
+fn extent(p0: f32, p1: f32, q0: f32, q1: f32, offset: Twips) -> Option<(Twips, Twips)> {
+    let low = p0.min(p1) + q0.min(q1);
+    let high = p0.max(p1) + q0.max(q1);
+    if !(low.is_finite() && high < 2_147_483_648.0_f32) {
+        return None;
+    }
+    let low = round_to_i32(low).checked_add(offset.get())?;
+    let high = round_to_i32(high).checked_add(offset.get())?;
+    Some((Twips::new(low), Twips::new(high)))
 }
 
 impl Default for Matrix {
@@ -992,5 +1024,84 @@ mod tests {
         assert_eq!(round_to_i32(2147483520f32), 2147483520);
         assert_eq!(round_to_i32(2147483648f32), i32::MIN);
         assert_eq!(round_to_i32(2147483904f32), i32::MIN);
+    }
+
+    #[test]
+    fn rectangle_product_bounds_its_transformed_corners() {
+        const SCALES: [f32; 14] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.37,
+            1.25,
+            20.0,
+            -65_536.0,
+            3.0e9,
+            1.0e38,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        const TWIPS: [i32; 12] = [
+            0,
+            1,
+            -1,
+            10,
+            -30,
+            2_000,
+            -19_999,
+            1_000_000,
+            i32::MAX,
+            i32::MAX - 1,
+            i32::MIN + 1,
+            i32::MIN + 2,
+        ];
+
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut pick = |len: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % len as u64) as usize
+        };
+
+        for _ in 0..200_000 {
+            let matrix = Matrix {
+                a: SCALES[pick(SCALES.len())],
+                b: SCALES[pick(SCALES.len())],
+                c: SCALES[pick(SCALES.len())],
+                d: SCALES[pick(SCALES.len())],
+                tx: Twips::new(TWIPS[pick(TWIPS.len())]),
+                ty: Twips::new(TWIPS[pick(TWIPS.len())]),
+            };
+            let rect = Rectangle {
+                x_min: Twips::new(TWIPS[pick(TWIPS.len())]),
+                x_max: Twips::new(TWIPS[pick(TWIPS.len())]),
+                y_min: Twips::new(TWIPS[pick(TWIPS.len())]),
+                y_max: Twips::new(TWIPS[pick(TWIPS.len())]),
+            };
+
+            let [first, rest @ ..] = [
+                matrix * Point::new(rect.x_min, rect.y_min),
+                matrix * Point::new(rect.x_min, rect.y_max),
+                matrix * Point::new(rect.x_max, rect.y_min),
+                matrix * Point::new(rect.x_max, rect.y_max),
+            ];
+            let mut expected = Rectangle {
+                x_min: first.x,
+                x_max: first.x,
+                y_min: first.y,
+                y_max: first.y,
+            };
+            for corner in rest {
+                expected.x_min = expected.x_min.min(corner.x);
+                expected.x_max = expected.x_max.max(corner.x);
+                expected.y_min = expected.y_min.min(corner.y);
+                expected.y_max = expected.y_max.max(corner.y);
+            }
+            assert_eq!(matrix * rect, expected, "{matrix:?} * {rect:?}");
+        }
     }
 }
