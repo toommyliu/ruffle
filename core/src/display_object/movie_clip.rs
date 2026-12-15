@@ -42,8 +42,8 @@ use crate::vminterface::Instantiator;
 use bitflags::bitflags;
 use core::fmt;
 use fnv::FnvHashMap;
-use gc_arena::barrier::unlock;
-use gc_arena::lock::{Lock, RefLock};
+use gc_arena::barrier::{Unlock, Write, unlock};
+use gc_arena::lock::{Lock, OnceLock, RefLock};
 use gc_arena::{Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
@@ -275,26 +275,16 @@ pub struct MovieClipData<'gc> {
     object1: Lock<Option<Avm1Object<'gc>>>,
     object2: Lock<Option<Avm2StageObject<'gc>>>,
 
-    drop_target: Lock<Option<DisplayObject<'gc>>>,
-
-    /// A DisplayObject (doesn't need to be visible) to use for hit tests instead of this clip.
-    hit_area: Lock<Option<DisplayObject<'gc>>>,
-
     /// List of tags queued up for the current frame.
     queued_tags: RefCell<FnvHashMap<Depth, QueuedTagList>>,
-
-    /// Attached audio (AVM1)
-    attached_audio: Lock<Option<NetStream<'gc>>>,
 
     /// The next MovieClip in the AVM1 execution list.
     ///
     /// `None` in an AVM2 movie.
     next_avm1_clip: Lock<Option<MovieClip<'gc>>>,
 
-    audio_stream: Cell<Option<SoundInstanceHandle>>,
+    rare: OnceLock<Box<RareMovieClipFields<'gc>>>,
 
-    #[collect(require_static)]
-    clip_event_handlers: OnceCell<Box<[ClipEventHandler]>>,
     /// This is lazily allocated on demand, to make `MovieClipData` smaller in the common case.
     #[collect(require_static)]
     drawing: OnceCell<Box<RefCell<Drawing>>>,
@@ -324,6 +314,23 @@ pub struct MovieClipData<'gc> {
 
     /// Show a hand cursor when the clip is in button mode.
     avm2_use_hand_cursor: Cell<bool>,
+}
+
+#[derive(Clone, Collect, Default)]
+#[collect(no_drop)]
+struct RareMovieClipFields<'gc> {
+    drop_target: Lock<Option<DisplayObject<'gc>>>,
+
+    /// A DisplayObject (doesn't need to be visible) to use for hit tests instead of this clip.
+    hit_area: Lock<Option<DisplayObject<'gc>>>,
+
+    /// Attached audio (AVM1)
+    attached_audio: Lock<Option<NetStream<'gc>>>,
+
+    audio_stream: Cell<Option<SoundInstanceHandle>>,
+
+    #[collect(require_static)]
+    clip_event_handlers: OnceCell<Box<[ClipEventHandler]>>,
 
     frame_label_cache: RefLock<Option<Box<FrameLabelCache<'gc>>>>,
 }
@@ -366,26 +373,21 @@ impl<'gc> MovieClipData<'gc> {
             shared: Lock::new(shared),
             tag_stream_pos: Cell::new(0),
             current_frame: Cell::new(0),
-            audio_stream: Cell::new(None),
             object1: Lock::new(None),
             object2: Lock::new(None),
-            clip_event_handlers: OnceCell::new(),
+            rare: OnceLock::new(),
             clip_event_flags: Cell::new(ClipEventFlag::empty()),
             flags: Cell::new(MovieClipFlags::empty()),
             drawing: OnceCell::new(),
             created_by: OnceCell::new(),
             avm2_enabled: Cell::new(true),
             avm2_use_hand_cursor: Cell::new(true),
-            frame_label_cache: RefLock::new(None),
             button_mode: Cell::new(false),
             last_queued_script_frame: Cell::new(None),
             queued_script_frame: Cell::new(0),
             has_pending_script: Cell::new(false),
             queued_goto: Cell::new(None),
-            drop_target: Lock::new(None),
             queued_tags: Default::default(),
-            hit_area: Lock::new(None),
-            attached_audio: Lock::new(None),
             next_avm1_clip: Lock::new(None),
         }
     }
@@ -393,6 +395,28 @@ impl<'gc> MovieClipData<'gc> {
     #[inline(always)]
     fn shared_cell(&self) -> Ref<'gc, MovieClipSharedMut> {
         Gc::as_ref(self.shared.get()).cell.borrow()
+    }
+
+    fn rare_fields(&self) -> Option<&RareMovieClipFields<'gc>> {
+        self.rare.get().map(Box::as_ref)
+    }
+
+    fn init_rare_fields(&self) -> &RareMovieClipFields<'gc> {
+        // SAFETY: The default fields contain no GC pointers.
+        unsafe { self.rare.unlock_unchecked() }.get_or_init(Box::default)
+    }
+
+    fn write_rare_fields(this: &Write<Self>) -> &Write<RareMovieClipFields<'gc>> {
+        // SAFETY: The box belongs exclusively to the clip covered by this write barrier.
+        unsafe { Write::assume(this.init_rare_fields()) }
+    }
+
+    fn audio_stream(&self) -> Option<SoundInstanceHandle> {
+        self.rare_fields()?.audio_stream.get()
+    }
+
+    fn take_audio_stream(&self) -> Option<SoundInstanceHandle> {
+        self.rare_fields()?.audio_stream.take()
     }
 }
 
@@ -535,7 +559,7 @@ impl<'gc> MovieClip<'gc> {
         write.tag_stream_pos.set(0);
         write.flags.set(MovieClipFlags::PLAYING);
         write.current_frame.set(0);
-        write.audio_stream.take();
+        write.take_audio_stream();
         self.mark_enter_frame_work();
         if is_root {
             self.set_perspective_projection(None);
@@ -818,11 +842,12 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn drop_target(self) -> Option<DisplayObject<'gc>> {
-        self.0.drop_target.get()
+        self.0.rare_fields()?.drop_target.get()
     }
 
     pub fn set_drop_target(self, mc: &Mutation<'gc>, drop_target: Option<DisplayObject<'gc>>) {
-        unlock!(Gc::write(mc, self.0), MovieClipData, drop_target).set(drop_target);
+        let fields = MovieClipData::write_rare_fields(Gc::write(mc, self.0));
+        unlock!(fields, RareMovieClipFields, drop_target).set(drop_target);
     }
 
     pub fn has_pending_script(self) -> bool {
@@ -1134,7 +1159,7 @@ impl<'gc> MovieClip<'gc> {
         to: FrameNumber,
         f: impl FnOnce(&[Avm2Value<'gc>]) -> R,
     ) -> Option<R> {
-        let cache = self.0.frame_label_cache.borrow();
+        let cache = self.0.rare_fields()?.frame_label_cache.borrow();
         let cache = cache.as_ref()?;
         let shared = self.0.shared.get();
         let hit = Gc::ptr_eq(cache.shared, shared)
@@ -1153,8 +1178,8 @@ impl<'gc> MovieClip<'gc> {
     ) {
         let shared = self.0.shared.get();
         let label_count = self.0.shared_cell().frame_labels.len();
-        let write = Gc::write(mc, self.0);
-        *unlock!(write, MovieClipData, frame_label_cache).borrow_mut() =
+        let fields = MovieClipData::write_rare_fields(Gc::write(mc, self.0));
+        *unlock!(fields, RareMovieClipFields, frame_label_cache).borrow_mut() =
             Some(Box::new(FrameLabelCache {
                 shared,
                 from,
@@ -1338,7 +1363,8 @@ impl<'gc> MovieClip<'gc> {
 
     /// Gets the clip events for this MovieClip.
     pub fn clip_actions(self) -> &'gc [ClipEventHandler] {
-        match Gc::as_ref(self.0).clip_event_handlers.get() {
+        let fields = Gc::as_ref(self.0).rare_fields();
+        match fields.and_then(|fields| fields.clip_event_handlers.get()) {
             Some(handlers) => handlers,
             None => &[],
         }
@@ -1352,11 +1378,12 @@ impl<'gc> MovieClip<'gc> {
         all_event_flags: ClipEventFlag,
         event_handlers: Box<[ClipEventHandler]>,
     ) {
-        if self.0.clip_event_handlers.get().is_some() {
+        let fields = self.0.init_rare_fields();
+        if fields.clip_event_handlers.get().is_some() {
             panic!("Clip event handlers already initialized");
         }
 
-        self.0.clip_event_handlers.get_or_init(|| event_handlers);
+        fields.clip_event_handlers.get_or_init(|| event_handlers);
         self.0.clip_event_flags.set(all_event_flags);
     }
 
@@ -1528,10 +1555,10 @@ impl<'gc> MovieClip<'gc> {
             .set(reader.get_ref().as_ptr() as u64 - tag_stream_start);
 
         // Check if our audio track has finished playing.
-        if let Some(audio_stream) = self.0.audio_stream.get()
+        if let Some(audio_stream) = self.0.audio_stream()
             && !context.is_sound_playing(audio_stream)
         {
-            self.0.audio_stream.take();
+            self.0.take_audio_stream();
         }
 
         if matches!(next_frame, NextFrame::Next) && is_action_script_3 {
@@ -2326,11 +2353,12 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn hit_area(self) -> Option<DisplayObject<'gc>> {
-        self.0.hit_area.get()
+        self.0.rare_fields()?.hit_area.get()
     }
 
     pub fn set_hit_area(self, mc: &Mutation<'gc>, hit_area: Option<DisplayObject<'gc>>) {
-        unlock!(Gc::write(mc, self.0), MovieClipData, hit_area).set(hit_area);
+        let fields = MovieClipData::write_rare_fields(Gc::write(mc, self.0));
+        unlock!(fields, RareMovieClipFields, hit_area).set(hit_area);
     }
 
     /// Resolve the AVM1 `hitArea` property for mouse picking, if set.
@@ -2490,18 +2518,19 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn attach_audio(self, context: &mut UpdateContext<'gc>, netstream: Option<NetStream<'gc>>) {
-        let old_netstream = self.0.attached_audio.get();
+        let old_netstream = self
+            .0
+            .rare_fields()
+            .and_then(|fields| fields.attached_audio.get());
         if netstream != old_netstream {
             if let Some(old_netstream) = old_netstream {
                 old_netstream.was_detached(context);
             }
 
+            let fields = MovieClipData::write_rare_fields(Gc::write(context.gc(), self.0));
+            unlock!(fields, RareMovieClipFields, attached_audio).set(netstream);
             if let Some(netstream) = netstream {
-                let write = Gc::write(context.gc(), self.0);
-                unlock!(write, MovieClipData, attached_audio).set(Some(netstream));
                 netstream.was_attached(context, self);
-            } else {
-                self.0.attached_audio.take();
             }
         }
     }
@@ -3572,7 +3601,7 @@ impl<'gc> MovieClipData<'gc> {
 
     /// Stops the audio stream if one is playing.
     fn stop_audio_stream(&self, context: &mut UpdateContext<'gc>) {
-        if let Some(audio_stream) = self.audio_stream.take() {
+        if let Some(audio_stream) = self.take_audio_stream() {
             context.stop_sound(audio_stream);
         }
     }
@@ -4866,8 +4895,7 @@ impl<'gc, 'a> MovieClip<'gc> {
     ) -> Result<(), Error> {
         let audio_stream = self.0.playing().then(|| {
             let read = self.0.shared_cell();
-            if let (Some(stream_info), None) = (&read.audio_stream_info, self.0.audio_stream.get())
-            {
+            if let (Some(stream_info), None) = (&read.audio_stream_info, self.0.audio_stream()) {
                 let mut slice = self.0.shared.get().swf.clone();
                 slice.end = slice.start + self.0.tag_stream_len();
                 slice.start += self.0.tag_stream_pos.get() as usize;
@@ -4877,8 +4905,8 @@ impl<'gc, 'a> MovieClip<'gc> {
             }
         });
 
-        if let Some(stream) = audio_stream.flatten() {
-            self.0.audio_stream.set(stream);
+        if let Some(Some(stream)) = audio_stream.flatten() {
+            self.0.init_rare_fields().audio_stream.set(Some(stream));
         }
 
         Ok(())
