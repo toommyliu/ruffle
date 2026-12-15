@@ -1,10 +1,9 @@
 // NOTE: The `shader_filter_common.wgsl` source is prepended to this before compilation.
 
 // Both passes of `blur.wgsl` (horizontal, then vertical) in one, for a
-// single quality pass with a small kernel: every vertical tap recomputes the
-// horizontal blur of its row, rounded as it would be when stored between
-// passes. The one difference is the fractional last tap of the vertical pass,
-// which blends two rows here instead of in the texture sampler.
+// single quality pass with a small kernel: each vertical tap samples midway
+// between two rows via bilinear filtering, matching `blur.wgsl`'s 1D pairing
+// along both axes.
 
 // One direction's kernel, as `struct Filter` in `blur.wgsl` describes it.
 struct Axis {
@@ -55,7 +54,7 @@ fn blur_row(uv: vec2<f32>) -> vec4<f32> {
     }
     total += center * 2.0;
     total += sample(origin + step * (a.m2 + a.last_offset)) * a.last_weight;
-    return floor(total / a.full_size * 255.0) / 255.0;
+    return total;
 }
 
 @fragment
@@ -65,10 +64,11 @@ fn main_fragment(in: filter__VertexOutput) -> @location(0) vec4<f32> {
     let uv = in.uv * filter_args.uv_scale + filter_args.uv_offset;
     let origin = uv - step * (b.m2 * 0.5);
     var total = blur_row(origin - step) * b.first_weight;
-    for (var k = 0.0; k < b.m2; k += 1.0) {
-        total += blur_row(origin + step * k);
+    var center = vec4<f32>(0.0);
+    for (var k = 0.5; k < b.m2; k += 2.0) {
+        center += blur_row(origin + step * k);
     }
-    let last = mix(blur_row(origin + step * b.m2), blur_row(origin + step * (b.m2 + 1.0)), b.last_offset);
-    total += last * b.last_weight;
-    return floor(total / b.full_size * 255.0) / 255.0;
+    total += center * 2.0;
+    total += blur_row(origin + step * (b.m2 + b.last_offset)) * b.last_weight;
+    return floor(total / (filter_args.x.full_size * b.full_size) * 255.0) / 255.0;
 }

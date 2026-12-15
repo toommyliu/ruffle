@@ -145,8 +145,8 @@ fn reduced_size((width, height): (u32, u32), (factor_x, factor_y): (u32, u32)) -
 fn single_pass_kernels(filter: &BlurFilterArgs) -> Option<[Kernel; 2]> {
     let kernel_x = Kernel::new(filter.blur_x.to_f32())?;
     let kernel_y = Kernel::new(filter.blur_y.to_f32())?;
-    // Every vertical tap blurs a row: first, pairs, last pair (two rows).
-    let samples = (kernel_y.m * 2.0 + 3.0) * (kernel_x.m + 2.0);
+    // Every vertical tap blurs a row: first, pairs, last.
+    let samples = (kernel_y.m + 2.0) * (kernel_x.m + 2.0);
     (filter.num_passes() == 1 && samples <= MAX_SINGLE_PASS_SAMPLES).then_some([kernel_x, kernel_y])
 }
 
