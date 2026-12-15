@@ -174,12 +174,13 @@ impl StencilBuffer {
         descriptors: &Descriptors,
         msaa_sample_count: u32,
         size: wgpu::Extent3d,
+        usage: wgpu::TextureUsages,
         pool: &mut TexturePool,
     ) -> Self {
         let texture = pool.get_texture(
             descriptors,
             size,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             wgpu::TextureFormat::Stencil8,
             msaa_sample_count,
         );
@@ -215,6 +216,7 @@ pub struct CommandTarget {
     frame_buffer_holds_image: Cell<bool>,
     keep_samples: bool,
     depth: OnceCell<StencilBuffer>,
+    transient_depth: OnceCell<StencilBuffer>,
     globals: Arc<Globals>,
     size: wgpu::Extent3d,
     format: wgpu::TextureFormat,
@@ -310,6 +312,7 @@ impl CommandTarget {
             frame_buffer_holds_image: Cell::new(false),
             keep_samples,
             depth: OnceCell::new(),
+            transient_depth: OnceCell::new(),
             globals,
             size,
             format,
@@ -551,10 +554,36 @@ impl CommandTarget {
         masks_before: bool,
         masks_after: bool,
     ) -> Option<wgpu::RenderPassDepthStencilAttachment<'_>> {
+        if !masks_before && !masks_after && descriptors.backend == wgpu::Backend::Metal {
+            let stencil = self.transient_depth.get_or_init(|| {
+                StencilBuffer::new(
+                    descriptors,
+                    self.sample_count,
+                    self.size,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
+                    pool,
+                )
+            });
+            return Some(wgpu::RenderPassDepthStencilAttachment {
+                view: stencil.view(),
+                depth_ops: None,
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+            });
+        }
         let new_buffer = self.depth.get().is_none();
-        let stencil = self
-            .depth
-            .get_or_init(|| StencilBuffer::new(descriptors, self.sample_count, self.size, pool));
+        let stencil = self.depth.get_or_init(|| {
+            StencilBuffer::new(
+                descriptors,
+                self.sample_count,
+                self.size,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+                pool,
+            )
+        });
         Some(wgpu::RenderPassDepthStencilAttachment {
             view: stencil.view(),
             depth_ops: None,
