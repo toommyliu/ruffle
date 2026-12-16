@@ -1322,6 +1322,109 @@ struct Temp {
     binding_sizes: Vec<u32>,
 }
 
+struct StageBindingCache {
+    buffers: [(usize, usize); adapter::MAX_BUFFERS as usize],
+    textures: [usize; 32],
+    samplers: [usize; 16],
+    sizes_slot: Option<u32>,
+    sizes: smallvec::SmallVec<[u32; 4]>,
+}
+
+impl Default for StageBindingCache {
+    fn default() -> Self {
+        Self {
+            buffers: [(0, 0); adapter::MAX_BUFFERS as usize],
+            textures: [0; 32],
+            samplers: [0; 16],
+            sizes_slot: None,
+            sizes: smallvec::SmallVec::new(),
+        }
+    }
+}
+
+impl StageBindingCache {
+    fn reset(&mut self) {
+        self.buffers.fill((0, 0));
+        self.textures.fill(0);
+        self.samplers.fill(0);
+        self.sizes_slot = None;
+        self.sizes.clear();
+    }
+
+    fn invalidate_buffer_slot(&mut self, slot: usize) {
+        if slot < self.buffers.len() {
+            self.buffers[slot] = (0, 0);
+        }
+        if self.sizes_slot == Some(slot as u32) {
+            self.sizes_slot = None;
+        }
+    }
+
+    fn record_sizes(&mut self, slot: u32, sizes: &[u32]) {
+        let idx = slot as usize;
+        if idx < self.buffers.len() {
+            self.buffers[idx] = (0, 0);
+        }
+        self.sizes_slot = Some(slot);
+        self.sizes.clear();
+        self.sizes.extend_from_slice(sizes);
+    }
+}
+
+struct RenderPassCache {
+    pipeline: usize,
+    front_winding: MTLWinding,
+    cull_mode: MTLCullMode,
+    triangle_fill_mode: MTLTriangleFillMode,
+    depth_clip_mode: MTLDepthClipMode,
+    depth_stencil: usize,
+    depth_bias: (i32, u32, u32),
+    stencil_reference: u32,
+    viewport: Option<[u32; 6]>,
+    scissor: Option<[u32; 4]>,
+    blend_constants: Option<[u32; 4]>,
+    vs: StageBindingCache,
+    fs: StageBindingCache,
+}
+
+impl Default for RenderPassCache {
+    fn default() -> Self {
+        Self {
+            pipeline: 0,
+            front_winding: MTLWinding::Clockwise,
+            cull_mode: MTLCullMode::None,
+            triangle_fill_mode: MTLTriangleFillMode::Fill,
+            depth_clip_mode: MTLDepthClipMode::Clip,
+            depth_stencil: 0,
+            depth_bias: (0, 0.0f32.to_bits(), 0.0f32.to_bits()),
+            stencil_reference: 0,
+            viewport: None,
+            scissor: None,
+            blend_constants: None,
+            vs: StageBindingCache::default(),
+            fs: StageBindingCache::default(),
+        }
+    }
+}
+
+impl RenderPassCache {
+    fn reset(&mut self) {
+        self.pipeline = 0;
+        self.front_winding = MTLWinding::Clockwise;
+        self.cull_mode = MTLCullMode::None;
+        self.triangle_fill_mode = MTLTriangleFillMode::Fill;
+        self.depth_clip_mode = MTLDepthClipMode::Clip;
+        self.depth_stencil = 0;
+        self.depth_bias = (0, 0.0f32.to_bits(), 0.0f32.to_bits());
+        self.stencil_reference = 0;
+        self.viewport = None;
+        self.scissor = None;
+        self.blend_constants = None;
+        self.vs.reset();
+        self.fs.reset();
+    }
+}
+
 // Any state in this struct that may be dirty after an abandoned encoding must
 // be reset in `discard_encoding` for possible encoder reuse.
 struct CommandState {
@@ -1355,12 +1458,14 @@ struct CommandState {
     /// [`ResourceBinding`]: naga::ResourceBinding
     storage_buffer_length_map: FastHashMap<(naga::ResourceBinding, u32), wgt::BufferSize>,
 
-    vertex_buffer_size_map: FastHashMap<u32, wgt::BufferSize>,
+    vertex_buffer_sizes: [u32; adapter::MAX_BUFFERS as usize],
 
     immediates: Vec<u32>,
 
     /// Timer query that should be executed when the next pass starts.
     pending_timer_queries: Vec<(QuerySet, u32)>,
+
+    render_cache: RenderPassCache,
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must
