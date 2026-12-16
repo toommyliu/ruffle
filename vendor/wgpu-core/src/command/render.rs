@@ -570,7 +570,8 @@ pub(crate) struct VertexSlot {
 #[derive(Debug, Default)]
 pub(crate) struct VertexState {
     slots: [Option<VertexSlot>; hal::MAX_VERTEX_BUFFERS],
-    has_dirty_slots: bool,
+    dirty_mask: u16,
+    bound_mask: u16,
     pub(crate) limits: VertexLimits,
 }
 
@@ -587,12 +588,17 @@ impl VertexState {
             range,
             is_dirty: true,
         });
-        self.has_dirty_slots = true;
+        let bit = 1u16 << slot;
+        self.dirty_mask |= bit;
+        self.bound_mask |= bit;
     }
 
     /// Clear a vertex buffer slot.
     pub(crate) fn clear_buffer(&mut self, slot: usize) {
         self.slots[slot] = None;
+        let bit = 1u16 << slot;
+        self.dirty_mask &= !bit;
+        self.bound_mask &= !bit;
     }
 
     /// Recompute the cached vertex and instance limits based on the current slots and pipeline.
@@ -606,11 +612,11 @@ impl VertexState {
     }
 
     fn last_assigned_index(&self) -> Option<usize> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.as_ref().map(|_| i))
-            .next_back()
+        if self.bound_mask == 0 {
+            None
+        } else {
+            Some(15 - self.bound_mask.leading_zeros() as usize)
+        }
     }
 
     pub(super) fn validate(
@@ -655,14 +661,13 @@ impl VertexState {
     where
         F: FnMut(u32, &Arc<Buffer>, BufferAddress, Option<BufferSize>),
     {
-        if !core::mem::take(&mut self.has_dirty_slots) {
-            return;
-        }
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            let Some(slot) = slot.as_mut() else { continue };
-            if !slot.is_dirty {
+        let mut mask = core::mem::take(&mut self.dirty_mask);
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(slot) = self.slots[i].as_mut() else {
                 continue;
-            }
+            };
             slot.is_dirty = false;
             let size = slot.range.end - slot.range.start;
             f(
