@@ -696,7 +696,6 @@ pub(super) fn encode_compute_pass(
                 deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
             },
             binder: Binder::new(),
-            temp_offsets: Vec::new(),
             dynamic_offset_count: 0,
             pending_discard_init_fixups: SurfacesInDiscardState::new(),
             scope: device.new_usage_scope(),

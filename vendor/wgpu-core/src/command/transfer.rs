@@ -1561,7 +1561,7 @@ pub(super) fn copy_texture_to_texture(
                 stencil.dst_base.aspect = hal::FormatAspects::STENCIL;
                 [depth, stencil]
             })
-            .collect::<Vec<_>>()
+            .collect::<smallvec::SmallVec<[_; 2]>>()
     } else if let Some(plane_count) = dst_format.planes() {
         regions
             .into_iter()
@@ -1588,9 +1588,9 @@ pub(super) fn copy_texture_to_texture(
                     plane_region
                 })
             })
-            .collect::<Vec<_>>()
+            .collect::<smallvec::SmallVec<[_; 2]>>()
     } else {
-        regions.collect::<Vec<_>>()
+        regions.collect::<smallvec::SmallVec<[_; 2]>>()
     };
     unsafe {
         state.raw_encoder.transition_textures(&barriers);

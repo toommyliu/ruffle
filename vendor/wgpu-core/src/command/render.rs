@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, sync::Arc};
 use core::{convert::Infallible, fmt, num::NonZeroU32, ops::Range, str};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -1441,7 +1441,7 @@ impl RenderPassInfo {
             });
         }
 
-        let mut attachment_set = crate::FastHashSet::default();
+        let mut attachment_set = SmallVec::<[(crate::track::TrackerIndex, u32, u32); 16]>::new();
 
         let mut color_attachments_hal =
             ArrayVec::<Option<hal::ColorAttachment<_>>, { hal::MAX_COLOR_ATTACHMENTS }>::new();
@@ -1512,17 +1512,15 @@ impl RenderPassInfo {
             .map_err(RenderPassErrorInner::ColorAttachment)?;
 
             fn check_attachment_overlap(
-                attachment_set: &mut crate::FastHashSet<(crate::track::TrackerIndex, u32, u32)>,
+                attachment_set: &mut SmallVec<[(crate::track::TrackerIndex, u32, u32); 16]>,
                 view: &TextureView,
                 depth_slice: Option<u32>,
             ) -> Result<(), ColorAttachmentError> {
                 let mut insert = |slice| {
                     let mip_level = view.desc.range.base_mip_level;
-                    if attachment_set.insert((
-                        view.parent.tracking_data.tracker_index(),
-                        mip_level,
-                        slice,
-                    )) {
+                    let entry = (view.parent.tracking_data.tracker_index(), mip_level, slice);
+                    if !attachment_set.contains(&entry) {
+                        attachment_set.push(entry);
                         Ok(())
                     } else {
                         Err(ColorAttachmentError::SubresourceOverlap {
@@ -2413,7 +2411,6 @@ pub(super) fn encode_render_pass(
                 scope: device.new_usage_scope(),
                 binder: Binder::new(),
 
-                temp_offsets: Vec::new(),
                 dynamic_offset_count: 0,
 
                 string_offset: 0,

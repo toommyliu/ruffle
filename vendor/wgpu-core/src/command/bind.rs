@@ -314,7 +314,7 @@ struct LateBufferBinding {
 #[derive(Debug, Default)]
 struct EntryPayload {
     group: Option<Arc<BindGroup>>,
-    dynamic_offsets: Vec<wgt::DynamicOffset>,
+    dynamic_offsets: smallvec::SmallVec<[wgt::DynamicOffset; 4]>,
     late_buffer_bindings: Vec<LateBufferBinding>,
     /// Since `LateBufferBinding` may contain information about the bindings
     /// not used by the pipeline, we need to know when to stop validating.
