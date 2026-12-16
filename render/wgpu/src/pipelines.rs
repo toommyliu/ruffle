@@ -206,7 +206,20 @@ impl Pipelines {
         msaa_sample_count: u32,
         bind_layouts: &BindLayouts,
     ) -> Self {
-        let colort_bindings = vec![Some(&bind_layouts.globals), Some(&bind_layouts.transforms)];
+        let make_layout =
+            |label: Option<&str>, bind_group_layouts: &[Option<&wgpu::BindGroupLayout>]| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label,
+                    bind_group_layouts,
+                    immediate_size: 0,
+                })
+            };
+
+        let colort_bindings = [Some(&bind_layouts.globals), Some(&bind_layouts.transforms)];
+        let color_layout = make_layout(
+            create_debug_label!("Color shape pipeline layout").as_deref(),
+            &colort_bindings,
+        );
 
         let color_pipelines = EnumMap::from_fn(|blend: TrivialBlend| {
             create_shape_pipeline(
@@ -216,9 +229,8 @@ impl Pipelines {
                 &shaders.color_shader,
                 msaa_sample_count,
                 &VERTEX_BUFFERS_DESCRIPTION_COLOR,
-                &colort_bindings,
+                color_layout.clone(),
                 blend.blend_state(),
-                0,
                 PrimitiveTopology::TriangleList,
             )
         });
@@ -230,17 +242,20 @@ impl Pipelines {
             &shaders.color_shader,
             msaa_sample_count,
             &VERTEX_BUFFERS_DESCRIPTION_COLOR,
-            &colort_bindings,
+            color_layout.clone(),
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-            0,
             PrimitiveTopology::LineStrip,
         );
 
-        let gradient_bindings = vec![
+        let gradient_bindings = [
             Some(&bind_layouts.globals),
             Some(&bind_layouts.transforms),
             Some(&bind_layouts.gradient),
         ];
+        let gradient_layout = make_layout(
+            create_debug_label!("Gradient shape pipeline layout").as_deref(),
+            &gradient_bindings,
+        );
 
         let gradient_pipelines = EnumMap::from_fn(|blend: TrivialBlend| {
             create_shape_pipeline(
@@ -250,15 +265,17 @@ impl Pipelines {
                 &shaders.gradient_shader,
                 msaa_sample_count,
                 &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
-                &gradient_bindings,
+                gradient_layout.clone(),
                 blend.blend_state(),
-                0,
                 PrimitiveTopology::TriangleList,
             )
         });
 
-        let complex_blend_bindings =
-            vec![Some(&bind_layouts.globals), None, Some(&bind_layouts.blend)];
+        let complex_blend_bindings = [Some(&bind_layouts.globals), None, Some(&bind_layouts.blend)];
+        let complex_blend_layout = make_layout(
+            create_debug_label!("Complex Blend shape pipeline layout").as_deref(),
+            &complex_blend_bindings,
+        );
 
         let complex_blend_pipelines = enum_map! {
             blend => create_shape_pipeline(
@@ -268,18 +285,21 @@ impl Pipelines {
                 &shaders.blend_shaders[blend],
                 msaa_sample_count,
                 &VERTEX_BUFFERS_DESCRIPTION_POS,
-                &complex_blend_bindings,
+                complex_blend_layout.clone(),
                 BlendState::REPLACE,
-                0,
                 PrimitiveTopology::TriangleList,
             )
         };
 
-        let bitmap_blend_bindings = vec![
+        let bitmap_blend_bindings = [
             Some(&bind_layouts.globals),
             Some(&bind_layouts.transforms),
             Some(&bind_layouts.bitmap),
         ];
+        let bitmap_layout = make_layout(
+            create_debug_label!("Bitmap shape pipeline layout").as_deref(),
+            &bitmap_blend_bindings,
+        );
 
         let bitmap_pipelines = EnumMap::from_fn(|blend: TrivialBlend| {
             create_shape_pipeline(
@@ -289,27 +309,17 @@ impl Pipelines {
                 &shaders.bitmap_shader,
                 msaa_sample_count,
                 &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
-                &bitmap_blend_bindings,
+                bitmap_layout.clone(),
                 blend.blend_state(),
-                0,
                 PrimitiveTopology::TriangleList,
             )
         });
-
-        let bitmap_opaque_pipeline_layout_label =
-            create_debug_label!("Opaque bitmap pipeline layout");
-        let bitmap_opaque_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: bitmap_opaque_pipeline_layout_label.as_deref(),
-                bind_group_layouts: &bitmap_blend_bindings,
-                immediate_size: 0,
-            });
 
         let bitmap_opaque = device.create_render_pipeline(&create_pipeline_descriptor(
             create_debug_label!("Bitmap opaque copy").as_deref(),
             &shaders.bitmap_shader,
             &shaders.bitmap_shader,
-            &bitmap_opaque_pipeline_layout,
+            &bitmap_layout,
             None,
             &[Some(wgpu::ColorTargetState {
                 format,
@@ -326,7 +336,7 @@ impl Pipelines {
             create_debug_label!("Bitmap opaque copy").as_deref(),
             &shaders.bitmap_shader,
             &shaders.bitmap_shader,
-            &bitmap_opaque_pipeline_layout,
+            &bitmap_layout,
             Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Stencil8,
                 depth_write_enabled: Some(false),
@@ -351,7 +361,7 @@ impl Pipelines {
         ));
 
         let multiply_pipelines = |shaders: [&wgpu::ShaderModule; 3], blend_state, step: &str| {
-            let pipeline = |name: &str, shader, vertex_buffers, bindings| {
+            let pipeline = |name: &str, shader, vertex_buffers, layout: &wgpu::PipelineLayout| {
                 create_shape_pipeline(
                     &format!("{name} (Multiply{step})"),
                     device,
@@ -359,9 +369,8 @@ impl Pipelines {
                     shader,
                     msaa_sample_count,
                     vertex_buffers,
-                    bindings,
+                    layout.clone(),
                     blend_state,
-                    0,
                     PrimitiveTopology::TriangleList,
                 )
             };
@@ -371,19 +380,19 @@ impl Pipelines {
                     "Color",
                     color,
                     &VERTEX_BUFFERS_DESCRIPTION_COLOR,
-                    &colort_bindings,
+                    &color_layout,
                 ),
                 gradient: pipeline(
                     "Gradient",
                     gradient,
                     &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
-                    &gradient_bindings,
+                    &gradient_layout,
                 ),
                 bitmap: pipeline(
                     "Bitmap",
                     bitmap,
                     &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
-                    &bitmap_blend_bindings,
+                    &bitmap_layout,
                 ),
             }
         };
@@ -421,26 +430,35 @@ impl Pipelines {
                     &bind_layouts.parent_copy
                 },
             );
-            let color_bindings = vec![
-                Some(&bind_layouts.globals),
-                Some(&bind_layouts.transforms),
-                None,
-                parent,
-            ];
-            let gradient_bindings = vec![
-                Some(&bind_layouts.globals),
-                Some(&bind_layouts.transforms),
-                Some(&bind_layouts.gradient),
-                parent,
-            ];
-            let bitmap_bindings = vec![
-                Some(&bind_layouts.globals),
-                Some(&bind_layouts.transforms),
-                Some(&bind_layouts.bitmap),
-                parent,
-            ];
+            let color_layout = make_layout(
+                create_debug_label!("Color (complex blend) shape pipeline layout").as_deref(),
+                &[
+                    Some(&bind_layouts.globals),
+                    Some(&bind_layouts.transforms),
+                    None,
+                    parent,
+                ],
+            );
+            let gradient_layout = make_layout(
+                create_debug_label!("Gradient (complex blend) shape pipeline layout").as_deref(),
+                &[
+                    Some(&bind_layouts.globals),
+                    Some(&bind_layouts.transforms),
+                    Some(&bind_layouts.gradient),
+                    parent,
+                ],
+            );
+            let bitmap_layout = make_layout(
+                create_debug_label!("Bitmap (complex blend) shape pipeline layout").as_deref(),
+                &[
+                    Some(&bind_layouts.globals),
+                    Some(&bind_layouts.transforms),
+                    Some(&bind_layouts.bitmap),
+                    parent,
+                ],
+            );
             let shaders = &shaders.complex_direct;
-            let pipeline = |name: &str, shader, vertex_buffers, bindings: &[_]| {
+            let pipeline = |name: &str, shader, vertex_buffers, layout| {
                 create_shape_pipeline(
                     &format!("{name} (complex blend)"),
                     device,
@@ -448,9 +466,8 @@ impl Pipelines {
                     shader,
                     msaa_sample_count,
                     vertex_buffers,
-                    bindings,
+                    layout,
                     BlendState::REPLACE,
-                    0,
                     PrimitiveTopology::TriangleList,
                 )
             };
@@ -459,28 +476,31 @@ impl Pipelines {
                     "Color",
                     &shaders.color,
                     &VERTEX_BUFFERS_DESCRIPTION_COLOR,
-                    &color_bindings,
+                    color_layout,
                 ),
                 gradient: pipeline(
                     "Gradient",
                     &shaders.gradient,
                     &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
-                    &gradient_bindings,
+                    gradient_layout,
                 ),
                 bitmap: pipeline(
                     "Bitmap",
                     &shaders.bitmap,
                     &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
-                    &bitmap_bindings,
+                    bitmap_layout,
                 ),
             }
         };
 
-        let alpha_mask_bindings = vec![
-            Some(&bind_layouts.globals),
-            Some(&bind_layouts.transforms),
-            Some(&bind_layouts.alpha_mask),
-        ];
+        let alpha_mask_layout = make_layout(
+            create_debug_label!("Alpha Mask shape pipeline layout").as_deref(),
+            &[
+                Some(&bind_layouts.globals),
+                Some(&bind_layouts.transforms),
+                Some(&bind_layouts.alpha_mask),
+            ],
+        );
 
         let alpha_mask_pipeline = create_shape_pipeline(
             "Alpha Mask",
@@ -489,9 +509,8 @@ impl Pipelines {
             &shaders.alpha_mask_shader,
             msaa_sample_count,
             &VERTEX_BUFFERS_DESCRIPTION_POS,
-            &alpha_mask_bindings,
+            alpha_mask_layout,
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-            0,
             PrimitiveTopology::TriangleList,
         );
 
@@ -576,17 +595,10 @@ fn create_shape_pipeline(
     shader: &wgpu::ShaderModule,
     msaa_sample_count: u32,
     vertex_buffers: &'static [Option<wgpu::VertexBufferLayout<'static>>],
-    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+    layout: wgpu::PipelineLayout,
     blend: BlendState,
-    immediate_size: u32,
     primitive_topology: PrimitiveTopology,
 ) -> ShapePipeline {
-    let pipeline_layout_label = create_debug_label!("{} shape pipeline layout", name);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: pipeline_layout_label.as_deref(),
-        bind_group_layouts,
-        immediate_size,
-    });
     ShapePipeline {
         name: name.to_owned(),
         device: device.clone(),
