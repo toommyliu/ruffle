@@ -632,12 +632,21 @@ pub struct QueueShared {
     relay: OnceLock<Relay>,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DepthStencilKey {
+    depth_compare: wgt::CompareFunction,
+    depth_write_enabled: bool,
+    stencil: wgt::StencilState,
+}
+
 #[derive(Debug)]
 pub struct Device {
     shared: Arc<AdapterShared>,
     features: wgt::Features,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
+    depth_stencil_states:
+        Mutex<FastHashMap<DepthStencilKey, Retained<ProtocolObject<dyn MTLDepthStencilState>>>>,
 }
 
 #[derive(Debug)]

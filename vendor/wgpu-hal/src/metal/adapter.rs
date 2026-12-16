@@ -110,6 +110,7 @@ impl crate::Adapter for super::Adapter {
                     features,
                     counters: Default::default(),
                     limits: limits.clone(),
+                    depth_stencil_states: Default::default(),
                 },
                 queue: super::Queue {
                     shared: Arc::new(QueueShared {

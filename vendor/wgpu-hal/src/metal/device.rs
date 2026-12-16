@@ -444,6 +444,7 @@ impl super::Device {
             features,
             counters: Default::default(),
             limits: limits.clone(),
+            depth_stencil_states: Default::default(),
         }
     }
 
@@ -1706,12 +1707,23 @@ impl crate::Device for super::Device {
                         descriptor.setStencilAttachmentPixelFormat(raw_format);
                     }
 
-                    let ds_descriptor = create_depth_stencil_desc(ds);
+                    let key = super::DepthStencilKey {
+                        depth_compare: ds.depth_compare.unwrap_or_default(),
+                        depth_write_enabled: ds.depth_write_enabled.unwrap_or_default(),
+                        stencil: ds.stencil.clone(),
+                    };
                     let raw = self
-                        .shared
-                        .device
-                        .newDepthStencilStateWithDescriptor(&ds_descriptor)
-                        .unwrap();
+                        .depth_stencil_states
+                        .lock()
+                        .entry(key)
+                        .or_insert_with(|| {
+                            let ds_descriptor = create_depth_stencil_desc(ds);
+                            self.shared
+                                .device
+                                .newDepthStencilStateWithDescriptor(&ds_descriptor)
+                                .unwrap()
+                        })
+                        .clone();
                     Some((raw, ds.bias))
                 }
                 None => None,
