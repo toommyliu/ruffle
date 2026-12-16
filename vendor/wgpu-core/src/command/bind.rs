@@ -245,8 +245,15 @@ mod compat {
             }
         }
 
-        pub fn assign(&mut self, index: usize, value: Arc<BindGroupLayout>) {
-            self.entries[index].assigned = Some(value);
+        pub fn assign(&mut self, index: usize, value: &Arc<BindGroupLayout>) {
+            let entry = &mut self.entries[index];
+            let same_bgl = entry
+                .assigned
+                .as_ref()
+                .is_some_and(|existing| existing.is_equal(value));
+            if !same_bgl {
+                entry.assigned = Some(value.clone());
+            }
             self.update_rebind_start_index(index);
         }
 
@@ -382,6 +389,22 @@ impl Binder {
         true
     }
 
+    pub(super) fn is_same_group(&self, index: usize, bind_group: &Arc<BindGroup>) -> bool {
+        self.payloads[index]
+            .group
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, bind_group))
+    }
+
+    pub(super) fn update_dynamic_offsets(&mut self, index: usize, offsets: &[wgt::DynamicOffset]) {
+        let payload = &mut self.payloads[index];
+        if payload.dynamic_offsets.as_slice() != offsets {
+            payload.dynamic_offsets.clear();
+            payload.dynamic_offsets.extend_from_slice(offsets);
+            self.manager.update_rebind_start_index(index);
+        }
+    }
+
     pub(super) fn assign_group<'a>(
         &'a mut self,
         index: usize,
@@ -420,7 +443,7 @@ impl Binder {
             }
         }
 
-        self.manager.assign(index, bind_group.layout.clone());
+        self.manager.assign(index, &bind_group.layout);
     }
 
     pub(super) fn clear_group(&mut self, index: usize) {

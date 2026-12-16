@@ -92,6 +92,12 @@ where
     state.dynamic_offset_count += num_dynamic_offsets;
 
     if let Some(bind_group) = bind_group {
+        if state.binder.is_same_group(index as usize, &bind_group) {
+            bind_group.validate_dynamic_bindings(index, offsets)?;
+            state.binder.update_dynamic_offsets(index as usize, offsets);
+            return Ok(());
+        }
+
         // Add the bind group to the tracker. This is done for both compute and
         // render passes, and is used to fail submission of the command buffer if
         // any resource in any of the bind groups has been destroyed, whether or
