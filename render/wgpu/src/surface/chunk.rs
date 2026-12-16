@@ -19,6 +19,7 @@ pub struct CommandRenderer<'encoder> {
     parent_copy: Option<&'encoder wgpu::BindGroup>,
     pipeline: Option<&'encoder wgpu::RenderPipeline>,
     bind_group: Option<&'encoder wgpu::BindGroup>,
+    parent_copy_bound: Option<(&'encoder wgpu::BindGroup, u32)>,
     vertex_buffer: Option<wgpu::BufferSlice<'encoder>>,
     index_buffer: Option<(&'encoder wgpu::Buffer, wgpu::IndexFormat)>,
     stencil_reference: Option<u32>,
@@ -45,6 +46,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             parent_copy,
             pipeline: None,
             bind_group: None,
+            parent_copy_bound: None,
             vertex_buffer: None,
             index_buffer: None,
             stencil_reference: None,
@@ -90,7 +92,11 @@ impl<'encoder> CommandRenderer<'encoder> {
             .filter(|_| !self.opaque_target)
     }
 
-    fn bind_parent_copy(&self, render_pass: &mut wgpu::RenderPass<'encoder>, blend: DirectBlend) {
+    fn bind_parent_copy(
+        &mut self,
+        render_pass: &mut wgpu::RenderPass<'encoder>,
+        blend: DirectBlend,
+    ) {
         if let DirectBlend::Complex(mode) = blend {
             let offset = DirectBlend::complex_direct_mode(mode)
                 * self.descriptors.complex_direct_mode_stride;
@@ -100,7 +106,10 @@ impl<'encoder> CommandRenderer<'encoder> {
                     .parent_copy
                     .expect("A complex blend draw must follow a parent copy"),
             };
-            render_pass.set_bind_group(3, binds, &[offset]);
+            if self.parent_copy_bound != Some((binds, offset)) {
+                render_pass.set_bind_group(3, binds, &[offset]);
+                self.parent_copy_bound = Some((binds, offset));
+            }
         }
     }
 
