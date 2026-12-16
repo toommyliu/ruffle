@@ -179,6 +179,10 @@ impl<Idx> InitTracker<Idx>
 where
     Idx: fmt::Debug + Ord + Copy + Default,
 {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.uninitialized_ranges.is_empty()
+    }
+
     pub(crate) fn new(size: Idx) -> Self {
         Self {
             uninitialized_ranges: iter::once(Idx::default()..size).collect(),

@@ -654,6 +654,17 @@ fn handle_texture_init(
     copy_size: &Extent3d,
     texture: &Arc<Texture>,
 ) -> Result<(), ClearError> {
+    if !texture
+        .has_uninitialized
+        .load(core::sync::atomic::Ordering::Acquire)
+        && (state.texture_memory_actions.discards_is_empty()
+            || !texture
+                .desc
+                .usage
+                .contains(TextureUsages::RENDER_ATTACHMENT))
+    {
+        return Ok(());
+    }
     let init_layer_range = if texture.desc.dimension == wgt::TextureDimension::D3 {
         // Init tracking only considers array layers, not depth/volume slices
         0..1

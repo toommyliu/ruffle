@@ -511,6 +511,7 @@ pub struct Buffer {
     pub(crate) usage: wgt::BufferUsages,
     pub(crate) size: wgt::BufferAddress,
     pub(crate) initialization_status: RwLock<BufferInitTracker>,
+    pub(crate) has_uninitialized: core::sync::atomic::AtomicBool,
     /// The `label` from the descriptor used to create the resource.
     pub(crate) label: String,
     pub(crate) tracking_data: TrackingData,
@@ -557,6 +558,35 @@ impl Buffer {
             .get(guard)
             .map(|_| ())
             .ok_or_else(|| DestroyedResourceError(self.error_ident()))
+    }
+
+    pub(crate) fn check_init_action(
+        &self,
+        action: &crate::init_tracker::BufferInitTrackerAction,
+    ) -> Option<crate::init_tracker::BufferInitTrackerAction> {
+        if !self
+            .has_uninitialized
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        self.initialization_status.read().check_action(action)
+    }
+
+    pub(crate) fn create_init_action(
+        self: &Arc<Self>,
+        query_range: Range<wgt::BufferAddress>,
+        kind: crate::init_tracker::MemoryInitKind,
+    ) -> Option<crate::init_tracker::BufferInitTrackerAction> {
+        if !self
+            .has_uninitialized
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        self.initialization_status
+            .read()
+            .create_action(self, query_range, kind)
     }
 
     /// Checks that the given buffer usage contains the required buffer usage,
@@ -1421,6 +1451,7 @@ pub struct Texture {
     pub(crate) _hal_usage: wgt::TextureUses,
     pub(crate) format_features: wgt::TextureFormatFeatures,
     pub(crate) initialization_status: RwLock<TextureInitTracker>,
+    pub(crate) has_uninitialized: core::sync::atomic::AtomicBool,
     pub(crate) full_range: TextureSelector,
     pub(crate) tracking_data: TrackingData,
     pub(crate) clear_mode: RwLock<TextureClearMode>,
@@ -1453,6 +1484,9 @@ impl Texture {
                     TextureInitTracker::new(desc.mip_level_count, 0)
                 },
             ),
+            has_uninitialized: core::sync::atomic::AtomicBool::new(
+                init && desc.mip_level_count > 0 && desc.array_layer_count() > 0,
+            ),
             full_range: TextureSelector {
                 mips: 0..desc.mip_level_count,
                 layers: 0..desc.array_layer_count(),
@@ -1478,6 +1512,7 @@ impl Texture {
                 rank::TEXTURE_INITIALIZATION_STATUS,
                 TextureInitTracker::new(0, 0),
             ),
+            has_uninitialized: core::sync::atomic::AtomicBool::new(false),
             full_range: TextureSelector {
                 mips: 0..desc.mip_level_count,
                 layers: 0..desc.array_layer_count(),

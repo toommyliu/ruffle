@@ -165,7 +165,13 @@ impl Queue {
                 ClearError::Device(e) => e,
                 _ => DeviceError::Lost,
             })?;
-            texture.initialization_status.write().mips[0].drain(0..1);
+            let mut status = texture.initialization_status.write();
+            status.mips[0].drain(0..1);
+            if status.is_empty() {
+                texture
+                    .has_uninitialized
+                    .store(false, Ordering::Release);
+            }
         }
 
         // Transition the texture to PRESENT in the device tracker.
@@ -841,10 +847,13 @@ impl Queue {
         // Ensure the overwritten bytes are marked as initialized so
         // they don't need to be nulled prior to mapping or binding.
         {
-            buffer
-                .initialization_status
-                .write()
-                .drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
+            let mut status = buffer.initialization_status.write();
+            status.drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
+            if status.is_empty() {
+                buffer
+                    .has_uninitialized
+                    .store(false, Ordering::Release);
+            }
         }
 
         Ok(())
@@ -964,6 +973,10 @@ impl Queue {
             } else {
                 dst_initialization_status.mips[destination.mip_level as usize]
                     .drain(init_layer_range);
+            }
+            if dst_initialization_status.is_empty() {
+                dst.has_uninitialized
+                    .store(false, Ordering::Release);
             }
         }
 
@@ -1226,6 +1239,10 @@ impl Queue {
             } else {
                 dst_initialization_status.mips[destination.mip_level as usize]
                     .drain(init_layer_range);
+            }
+            if dst_initialization_status.is_empty() {
+                dst.has_uninitialized
+                    .store(false, Ordering::Release);
             }
         }
 

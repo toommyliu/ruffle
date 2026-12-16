@@ -283,11 +283,8 @@ pub(crate) fn map_buffer(
             mapped[fill_range].fill(0);
         }
     } else {
-        for uninitialized in buffer
-            .initialization_status
-            .write()
-            .drain(offset..(size + offset))
-        {
+        let mut status = buffer.initialization_status.write();
+        for uninitialized in status.drain(offset..(size + offset)) {
             // The mapping's pointer is already offset, however we track the
             // uninitialized range relative to the buffer's start.
             let fill_range =
@@ -301,6 +298,11 @@ pub(crate) fn map_buffer(
             {
                 unsafe { raw_device.flush_mapped_ranges(raw_buffer, &[uninitialized]) };
             }
+        }
+        if status.is_empty() {
+            buffer
+                .has_uninitialized
+                .store(false, core::sync::atomic::Ordering::Release);
         }
     }
 

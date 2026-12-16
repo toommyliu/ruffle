@@ -1129,6 +1129,7 @@ impl Device {
                 rank::BUFFER_INITIALIZATION_STATUS,
                 BufferInitTracker::new(aligned_size),
             ),
+            has_uninitialized: AtomicBool::new(aligned_size > 0),
             map_state: Mutex::new(rank::BUFFER_MAP_STATE, resource::BufferMapState::Idle),
             label: desc.label.to_string(),
             tracking_data: TrackingData::new(self.tracker_indices.buffers.clone()),
@@ -1166,7 +1167,15 @@ impl Device {
             // Zero initialize memory and then mark the buffer as initialized
             // (it's guaranteed that this is the case by the time the buffer is usable)
             staging_buffer.write_zeros();
-            buffer.initialization_status.write().drain(0..aligned_size);
+            {
+                let mut status = buffer.initialization_status.write();
+                status.drain(0..aligned_size);
+                if status.is_empty() {
+                    buffer
+                        .has_uninitialized
+                        .store(false, Ordering::Release);
+                }
+            }
 
             *buffer.map_state.lock() = resource::BufferMapState::Init { staging_buffer };
             wgt::BufferUses::COPY_DST
@@ -1326,6 +1335,7 @@ impl Device {
                 rank::BUFFER_INITIALIZATION_STATUS,
                 BufferInitTracker::new(0),
             ),
+            has_uninitialized: AtomicBool::new(false),
             map_state: Mutex::new(rank::BUFFER_MAP_STATE, resource::BufferMapState::Idle),
             label: desc.label.to_string(),
             tracking_data: TrackingData::new(self.tracker_indices.buffers.clone()),

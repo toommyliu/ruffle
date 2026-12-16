@@ -102,6 +102,10 @@ impl TextureInitTracker {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mips.iter().all(|m| m.is_empty())
+    }
+
     pub(crate) fn discard(&mut self, mip_level: u32, layer: u32) {
         self.mips[mip_level as usize].discard(layer);
     }

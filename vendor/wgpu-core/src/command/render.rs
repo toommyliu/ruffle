@@ -2960,13 +2960,11 @@ fn set_index_buffer(
     let end = offset + resolved_size;
     state.index.update_buffer(offset..end, index_format);
 
-    state.pass.base.buffer_memory_init_actions.extend(
-        buffer.initialization_status.read().create_action(
-            &buffer,
-            offset..end,
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
+    state
+        .pass
+        .base
+        .buffer_memory_init_actions
+        .extend(buffer.create_init_action(offset..end, MemoryInitKind::NeedsInitializedMemory));
 
     unsafe {
         hal::DynCommandEncoder::set_index_buffer(
@@ -3024,11 +3022,7 @@ fn set_vertex_buffer(
             .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
 
         state.pass.base.buffer_memory_init_actions.extend(
-            buffer.initialization_status.read().create_action(
-                &buffer,
-                buffer_range.clone(),
-                MemoryInitKind::NeedsInitializedMemory,
-            ),
+            buffer.create_init_action(buffer_range.clone(), MemoryInitKind::NeedsInitializedMemory),
         );
 
         state

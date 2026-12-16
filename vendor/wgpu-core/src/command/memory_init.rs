@@ -61,6 +61,10 @@ impl CommandBufferTextureMemoryActions {
             .any(|discard| core::ptr::eq(Arc::as_ptr(&discard.texture), texture))
     }
 
+    pub(crate) fn discards_is_empty(&self) -> bool {
+        self.discards.is_empty()
+    }
+
     // Registers a TextureInitTrackerAction.
     // Returns previously discarded surface that need to be initialized *immediately* now.
     // Only returns a non-empty list if action is MemoryInitKind::NeedsInitializedMemory.
@@ -78,13 +82,29 @@ impl CommandBufferTextureMemoryActions {
         // We don't need to add MemoryInitKind::NeedsInitializedMemory to
         // init_actions if a surface is part of the discard list. But that would
         // mean splitting up the action which is more than we'd win here.
-        self.init_actions.extend(
-            action
+        if action
+            .texture
+            .has_uninitialized
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            self.init_actions.extend(
+                action
+                    .texture
+                    .initialization_status
+                    .read()
+                    .check_action(action),
+            );
+        }
+
+        if self.discards.is_empty()
+            || !action
                 .texture
-                .initialization_status
-                .read()
-                .check_action(action),
-        );
+                .desc
+                .usage
+                .contains(wgt::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return immediately_necessary_clears;
+        }
 
         // We expect very few discarded surfaces at any point in time which is
         // why a simple linear search is likely best. (i.e. most of the time
@@ -195,7 +215,9 @@ impl BakedCommands {
             let uninitialized_ranges = initialization_status.drain(buffer_use.range.start..end);
 
             match buffer_use.kind {
-                MemoryInitKind::ImplicitlyInitialized => {}
+                MemoryInitKind::ImplicitlyInitialized => {
+                    drop(uninitialized_ranges);
+                }
                 MemoryInitKind::NeedsInitializedMemory => {
                     match uninitialized_ranges_per_buffer.entry(buffer_use.buffer.tracker_index()) {
                         Entry::Vacant(e) => {
@@ -209,6 +231,12 @@ impl BakedCommands {
                         }
                     }
                 }
+            }
+            if initialization_status.is_empty() {
+                buffer_use
+                    .buffer
+                    .has_uninitialized
+                    .store(false, core::sync::atomic::Ordering::Release);
             }
         }
 
@@ -307,6 +335,12 @@ impl BakedCommands {
                     }
                 }
             }
+            if initialization_status.is_empty() {
+                texture_use
+                    .texture
+                    .has_uninitialized
+                    .store(false, core::sync::atomic::Ordering::Release);
+            }
 
             // TODO: Could we attempt some range collapsing here?
             for range in ranges.drain(..) {
@@ -339,11 +373,12 @@ impl BakedCommands {
         // cmdbuf start, we discard init states for textures it left discarded
         // after its execution.
         for surface_discard in self.texture_memory_actions.discards.iter() {
+            let mut status = surface_discard.texture.initialization_status.write();
             surface_discard
                 .texture
-                .initialization_status
-                .write()
-                .discard(surface_discard.mip_level, surface_discard.layer);
+                .has_uninitialized
+                .store(true, core::sync::atomic::Ordering::Release);
+            status.discard(surface_discard.mip_level, surface_discard.layer);
         }
 
         Ok(())
