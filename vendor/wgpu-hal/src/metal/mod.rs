@@ -1197,14 +1197,19 @@ impl PipelineStageInfo {
     fn assign_from(&mut self, other: &Self) {
         self.immediates = other.immediates;
         self.sizes_slot = other.sizes_slot;
-        self.sized_bindings.clear();
-        self.sized_bindings.extend_from_slice(&other.sized_bindings);
-        self.vertex_buffer_mappings = Arc::clone(&other.vertex_buffer_mappings);
-        self.library = Some(other.library.as_ref().unwrap().clone());
+        if !self.sized_bindings.is_empty() || !other.sized_bindings.is_empty() {
+            self.sized_bindings.clear();
+            self.sized_bindings.extend_from_slice(&other.sized_bindings);
+        }
+        if !Arc::ptr_eq(&self.vertex_buffer_mappings, &other.vertex_buffer_mappings) {
+            self.vertex_buffer_mappings = Arc::clone(&other.vertex_buffer_mappings);
+        }
         self.raw_wg_size = other.raw_wg_size;
-        self.work_group_memory_sizes.clear();
-        self.work_group_memory_sizes
-            .extend_from_slice(&other.work_group_memory_sizes);
+        if !self.work_group_memory_sizes.is_empty() || !other.work_group_memory_sizes.is_empty() {
+            self.work_group_memory_sizes.clear();
+            self.work_group_memory_sizes
+                .extend_from_slice(&other.work_group_memory_sizes);
+        }
     }
 }
 
