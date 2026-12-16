@@ -601,6 +601,10 @@ impl VertexState {
         self.bound_mask &= !bit;
     }
 
+    pub(crate) fn is_slot_bound(&self, slot: usize) -> bool {
+        slot < hal::MAX_VERTEX_BUFFERS && (self.bound_mask & (1u16 << slot)) != 0
+    }
+
     /// Recompute the cached vertex and instance limits based on the current slots and pipeline.
     pub(crate) fn update_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
         self.limits = VertexLimits::new(
@@ -778,6 +782,7 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
         self.index.reset();
         self.vertex = Default::default();
         self.immediate_slots_set = Default::default();
+        self.ready_family = None;
     }
 
     /// Flush dirty vertex buffer slots to the HAL encoder in preparation for a draw call.
@@ -2425,12 +2430,6 @@ pub(super) fn encode_render_pass(
         };
 
         for command in base.commands.drain(..) {
-            if !matches!(
-                command,
-                ArcRenderCommand::Draw { .. } | ArcRenderCommand::DrawIndexed { .. }
-            ) {
-                state.ready_family = None;
-            }
             match command {
                 ArcRenderCommand::SetBindGroup {
                     index,
@@ -2438,7 +2437,7 @@ pub(super) fn encode_render_pass(
                     bind_group,
                 } => {
                     let scope = PassErrorScope::SetBindGroup;
-                    pass::set_bind_group::<RenderPassErrorInner>(
+                    let preserves_readiness = pass::set_bind_group::<RenderPassErrorInner>(
                         &mut state.pass,
                         device,
                         &base.dynamic_offsets,
@@ -2448,8 +2447,12 @@ pub(super) fn encode_render_pass(
                         true,
                     )
                     .map_pass_err(scope)?;
+                    if !preserves_readiness {
+                        state.ready_family = None;
+                    }
                 }
                 ArcRenderCommand::SetPipeline(pipeline) => {
+                    state.ready_family = None;
                     let scope = PassErrorScope::SetPipelineRender;
                     set_pipeline(&mut state, device, pipeline).map_pass_err(scope)?;
                 }
@@ -2459,6 +2462,9 @@ pub(super) fn encode_render_pass(
                     offset,
                     size,
                 } => {
+                    if state.index.buffer_format != Some(index_format) {
+                        state.ready_family = None;
+                    }
                     let scope = PassErrorScope::SetIndexBuffer;
                     set_index_buffer(&mut state, device, buffer, index_format, offset, size)
                         .map_pass_err(scope)?;
@@ -2469,6 +2475,9 @@ pub(super) fn encode_render_pass(
                     offset,
                     size,
                 } => {
+                    if buffer.is_none() || !state.vertex.is_slot_bound(slot as usize) {
+                        state.ready_family = None;
+                    }
                     let scope = PassErrorScope::SetVertexBuffer;
                     set_vertex_buffer(&mut state, device, slot, buffer, offset, size)
                         .map_pass_err(scope)?;
@@ -2705,6 +2714,7 @@ pub(super) fn encode_render_pass(
                     .map_pass_err(scope)?;
                 }
                 ArcRenderCommand::ExecuteBundle(bundle) => {
+                    state.ready_family = None;
                     let scope = PassErrorScope::ExecuteBundle;
                     execute_bundle(
                         &mut state,

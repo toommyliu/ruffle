@@ -64,7 +64,7 @@ pub(crate) fn set_bind_group<E>(
     num_dynamic_offsets: usize,
     bind_group: Option<Arc<BindGroup>>,
     merge_bind_groups: bool,
-) -> Result<(), E>
+) -> Result<bool, E>
 where
     E: From<DeviceError>
         + From<BindGroupIndexOutOfRange>
@@ -95,7 +95,7 @@ where
         if state.binder.is_same_group(index as usize, &bind_group) {
             bind_group.validate_dynamic_bindings(index, offsets)?;
             state.binder.update_dynamic_offsets(index as usize, offsets);
-            return Ok(());
+            return Ok(true);
         }
 
         // Add the bind group to the tracker. This is done for both compute and
@@ -119,9 +119,10 @@ where
         //Note: stateless trackers are not merged: the lifetime reference
         // is held to the bind group itself.
 
-        state
+        let preserves_readiness = state
             .binder
             .assign_group(index as usize, bind_group, offsets);
+        Ok(preserves_readiness)
     } else {
         if !offsets.is_empty() {
             return Err(BindError::DynamicOffsetCountNotZero {
@@ -132,9 +133,8 @@ where
         }
 
         state.binder.clear_group(index as usize);
-    };
-
-    Ok(())
+        Ok(false)
+    }
 }
 
 /// Implementation of `flush_bindings` for both compute and render passes.

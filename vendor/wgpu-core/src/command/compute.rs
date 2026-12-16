@@ -792,7 +792,7 @@ pub(super) fn encode_compute_pass(
                 bind_group,
             } => {
                 let scope = PassErrorScope::SetBindGroup;
-                pass::set_bind_group::<ComputePassErrorInner>(
+                let _ = pass::set_bind_group::<ComputePassErrorInner>(
                     &mut state.pass,
                     device,
                     &base.dynamic_offsets,

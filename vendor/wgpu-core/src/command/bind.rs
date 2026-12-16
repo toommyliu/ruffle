@@ -245,7 +245,7 @@ mod compat {
             }
         }
 
-        pub fn assign(&mut self, index: usize, value: &Arc<BindGroupLayout>) {
+        pub fn assign(&mut self, index: usize, value: &Arc<BindGroupLayout>) -> bool {
             let entry = &mut self.entries[index];
             let same_bgl = entry
                 .assigned
@@ -255,6 +255,7 @@ mod compat {
                 entry.assigned = Some(value.clone());
             }
             self.update_rebind_start_index(index);
+            same_bgl
         }
 
         pub fn clear(&mut self, index: usize) {
@@ -410,7 +411,7 @@ impl Binder {
         index: usize,
         bind_group: &Arc<BindGroup>,
         offsets: &[wgt::DynamicOffset],
-    ) {
+    ) -> bool {
         let payload = &mut self.payloads[index];
         payload.group = Some(bind_group.clone());
         payload.dynamic_offsets.clear();
@@ -443,7 +444,10 @@ impl Binder {
             }
         }
 
-        self.manager.assign(index, &bind_group.layout);
+        let no_late_bindings = payload.late_bindings_effective_count == 0
+            && bind_group.late_buffer_binding_infos.is_empty();
+        let same_bgl = self.manager.assign(index, &bind_group.layout);
+        same_bgl && no_late_bindings
     }
 
     pub(super) fn clear_group(&mut self, index: usize) {
