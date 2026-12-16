@@ -363,7 +363,12 @@ impl TextureUsageScope {
         bind_group: &TextureViewBindGroupState,
     ) -> Result<(), ResourceUsageCompatibilityError> {
         for (view, usage) in bind_group.views.iter() {
-            unsafe { self.merge_single(&view.parent, Some(view.selector.clone()), *usage)? };
+            let selector = if view.selector == view.parent.full_range {
+                None
+            } else {
+                Some(view.selector.clone())
+            };
+            unsafe { self.merge_single(&view.parent, selector, *usage)? };
         }
 
         Ok(())
@@ -391,6 +396,13 @@ impl TextureUsageScope {
         let index = texture.tracker_index().as_usize();
 
         self.tracker_assert_in_bounds(index);
+
+        if unsafe { self.metadata.contains_unchecked(index) } {
+            let current = unsafe { *self.set.simple.get_unchecked(index) };
+            if current != TextureUses::COMPLEX && current.contains(new_state) {
+                return Ok(());
+            }
+        }
 
         let texture_selector = &texture.full_range;
         unsafe {
